@@ -756,16 +756,6 @@ export function drawStickman(ctx, v, time, { selected = false, controlled = fals
   ctx.save();
   ctx.translate(0, headY);
 
-  if (flap > 0.04) {
-    ctx.fillStyle = '#2a2422';
-    ctx.beginPath();
-    ctx.moveTo(-headR * dir * 0.85, 1.5);
-    ctx.lineTo(headR * dir * 0.92, 1.5);
-    ctx.lineTo(headR * dir * 0.82, 1.5 - Math.sin(openRad) * headR * 1.65);
-    ctx.closePath();
-    ctx.fill();
-  }
-
   // Lower jaw
   ctx.fillStyle = '#faf7f0';
   ctx.strokeStyle = '#22211e';
