@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Village</title>
+  <meta name="description" content="A minimalist shared village of AI stickmen with R.E.P.O.-style flapping mouths, TTS voices, MIMIC voice cloning, and persistent memories." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css?v=1" />
+</head>
+<body>
+  <div id="app">
+    <!-- Full-viewport minimalist village canvas -->
+    <canvas id="village-canvas" aria-label="AI Village"></canvas>
+
+    <!-- Minimal floating top bar -->
+    <header class="hud-top">
+      <div class="brand-cluster">
+        <h1 class="brand-title">AI Village</h1>
+        <span class="brand-meta" id="village-meta">8 villagers · Local</span>
+      </div>
+
+      <nav class="hud-actions" aria-label="Village Controls">
+        <button class="pill-btn" id="btn-mode" title="Switch between Observer and Walkable Avatar">
+          <span class="pill-icon" id="mode-icon">◎</span>
+          <span id="mode-label">Observe</span>
+        </button>
+        <button class="pill-btn pill-primary" id="btn-add-villager">
+          <span>+</span>
+          <span>Import Villager</span>
+        </button>
+        <button class="pill-btn" id="btn-brain" title="AI Brain & Shared Village Sync">
+          <span>Brain &amp; Sync</span>
+        </button>
+        <button class="pill-btn pill-icon-only" id="btn-sound" title="Toggle Sound & TTS" aria-label="Toggle Sound">
+          <span id="sound-icon">🔊</span>
+        </button>
+      </nav>
+    </header>
+
+    <!-- Walk mode subtle hint -->
+    <div class="walk-hint" id="walk-hint" hidden>
+      Walking as <strong id="walk-name">You</strong> · Use <kbd>WASD</kbd> or click anywhere to walk · Click a villager to talk
+    </div>
+
+    <!-- Bottom-left minimalist villager inspector & chat sheet (slides in when clicking a villager) -->
+    <aside class="chat-panel" id="chat-panel" hidden aria-label="Villager Conversation">
+      <div class="chat-header">
+        <div class="chat-identity">
+          <span class="chat-dot" id="chat-dot"></span>
+          <div>
+            <div class="chat-name-row">
+              <h2 class="chat-name" id="chat-name">Milo</h2>
+              <span class="chat-role" id="chat-role">Baker</span>
+            </div>
+            <p class="chat-mood" id="chat-mood">Content · Near the Bakery</p>
+          </div>
+        </div>
+        <div class="chat-header-actions">
+          <button class="ghost-btn" id="btn-walk-as" title="Control this villager">Walk as</button>
+          <button class="ghost-btn" id="btn-close-chat" aria-label="Close">✕</button>
+        </div>
+      </div>
+
+      <div class="chat-tabs">
+        <button class="tab-btn active" data-tab="talk">Talk</button>
+        <button class="tab-btn" data-tab="memories">Memories <span id="mem-count">0</span></button>
+        <button class="tab-btn" data-tab="bonds">Bonds</button>
+      </div>
+
+      <div class="chat-body" id="tab-talk">
+        <div class="chat-log" id="chat-log"></div>
+        <form class="chat-form" id="chat-form">
+          <input type="text" id="chat-input" placeholder="Say something to them…" autocomplete="off" maxlength="220" />
+          <button type="submit" class="send-btn" id="btn-send">Speak</button>
+        </form>
+      </div>
+
+      <div class="chat-body" id="tab-memories" hidden>
+        <ul class="memory-list" id="memory-list"></ul>
+      </div>
+
+      <div class="chat-body" id="tab-bonds" hidden>
+        <ul class="bond-list" id="bond-list"></ul>
+      </div>
+    </aside>
+
+    <!-- Subtle bottom-right live village whisper feed (can collapse) -->
+    <div class="whisper-bar" id="whisper-bar">
+      <span class="whisper-label" id="whisper-text">The village is waking up…</span>
+    </div>
+  </div>
+
+  <!-- MODAL: Import Your Own Villager (Mii-style + MIMIC voice bridge) -->
+  <div class="modal-backdrop" id="modal-import" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="import-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="import-title">Import a Villager</h2>
+          <p class="modal-sub">Create your stickman and attach your MIMIC voice clone or a TTS voice.</p>
+        </div>
+        <button class="ghost-btn" id="btn-close-import" aria-label="Close">✕</button>
+      </div>
+
+      <div class="import-grid">
+        <!-- Left: Live R.E.P.O. flapping head preview -->
+        <div class="preview-column">
+          <div class="preview-stage">
+            <canvas id="preview-canvas" width="220" height="240"></canvas>
+            <button type="button" class="pill-btn preview-test-btn" id="btn-test-flap">Test Talk Flap</button>
+          </div>
+
+          <div class="field">
+            <label>Accent Color</label>
+            <div class="swatch-row" id="color-swatches"></div>
+          </div>
+
+          <div class="field">
+            <label>Accessory</label>
+            <div class="chip-grid" id="accessory-chips"></div>
+          </div>
+        </div>
+
+        <!-- Right: Identity + MIMIC Voice -->
+        <div class="form-column">
+          <div class="field">
+            <label for="inp-v-name">Name</label>
+            <input type="text" id="inp-v-name" placeholder="e.g. Landry" maxlength="24" />
+          </div>
+
+          <div class="field">
+            <label for="inp-v-role">Role / Vibe</label>
+            <input type="text" id="inp-v-role" placeholder="e.g. Stargazer, Musician, Wanderer" maxlength="36" />
+          </div>
+
+          <div class="field">
+            <label for="inp-v-bio">Personality &amp; Interests</label>
+            <textarea id="inp-v-bio" rows="2" maxlength="200" placeholder="Friendly, curious, loves talking about music, games, and late-night ideas…"></textarea>
+          </div>
+
+          <div class="field">
+            <label>Voice Source</label>
+            <div class="voice-mode-tabs" id="voice-mode-tabs">
+              <button type="button" class="vtab active" data-vmode="mimic">MIMIC Voice</button>
+              <button type="button" class="vtab" data-vmode="record">Record Mic</button>
+              <button type="button" class="vtab" data-vmode="tts">Browser TTS</button>
+            </div>
+
+            <!-- MIMIC Saved Voices -->
+            <div class="voice-pane" id="vpane-mimic">
+              <select id="sel-mimic-voice"></select>
+              <p class="field-hint" id="mimic-hint">
+                Reads voices saved in <a href="https://landrcy.github.io/mimic/" target="_blank" rel="noopener">MIMIC</a> automatically on this browser.
+              </p>
+            </div>
+
+            <!-- Direct Mic Recorder -->
+            <div class="voice-pane" id="vpane-record" hidden>
+              <div class="rec-row">
+                <button type="button" class="pill-btn" id="btn-quick-rec">● Record 6–12s Clip</button>
+                <span class="field-hint" id="quick-rec-status">Ready to record your voice</span>
+              </div>
+              <p class="field-hint">Saves directly into MIMIC &amp; clones your voice on-device when your villager speaks.</p>
+            </div>
+
+            <!-- Built-in Browser TTS -->
+            <div class="voice-pane" id="vpane-tts" hidden>
+              <select id="sel-tts-voice"></select>
+              <div class="slider-pair">
+                <label>Pitch <span id="lbl-pitch">1.0</span>
+                  <input type="range" id="rng-pitch" min="0.6" max="1.6" step="0.05" value="1.0" />
+                </label>
+                <label>Speed <span id="lbl-rate">1.0</span>
+                  <input type="range" id="rng-rate" min="0.8" max="1.35" step="0.05" value="1.0" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-foot">
+            <label class="check-inline">
+              <input type="checkbox" id="chk-walk-immediately" />
+              <span>Walk as this villager right away</span>
+            </label>
+            <button type="button" class="pill-btn pill-primary" id="btn-create-villager">Drop into Village</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DRAWER: AI Brain & Shared Village Sync -->
+  <div class="modal-backdrop" id="modal-brain" hidden>
+    <div class="modal-card modal-narrow" role="dialog" aria-modal="true" aria-labelledby="brain-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="brain-title">Brain &amp; Shared Village</h2>
+          <p class="modal-sub">Upgrade villager intelligence or connect a shared cloud village.</p>
+        </div>
+        <button class="ghost-btn" id="btn-close-brain" aria-label="Close">✕</button>
+      </div>
+
+      <section class="settings-section">
+        <h3>AI Villager Brain</h3>
+        <div class="field">
+          <label for="sel-brain-mode">Intelligence Mode</label>
+          <select id="sel-brain-mode">
+            <option value="hybrid">Built-in Memory Engine (Instant, Zero Setup)</option>
+            <option value="gemini">Google Gemini API (Free Key · Super Smart)</option>
+            <option value="groq">Groq API (Free Key · Ultra Fast Llama 3)</option>
+            <option value="openai">OpenAI-Compatible Endpoint</option>
+          </select>
+        </div>
+        <div class="field" id="api-key-wrap" hidden>
+          <label for="inp-api-key">API Key (stored only in your browser)</label>
+          <input type="password" id="inp-api-key" placeholder="Paste API key…" autocomplete="off" />
+        </div>
+        <div class="field" id="api-url-wrap" hidden>
+          <label for="inp-api-url">Custom Base URL</label>
+          <input type="url" id="inp-api-url" placeholder="https://api.openai.com/v1/chat/completions" />
+        </div>
+        <div class="field">
+          <label class="check-inline">
+            <input type="checkbox" id="chk-mimic-engine" checked />
+            <span>Use on-device MIMIC neural voice cloning for imported voices</span>
+          </label>
+          <p class="field-hint" id="mimic-engine-status">Idle — loads cached Pocket TTS only when a MIMIC villager speaks.</p>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <h3>Shared Village Sync (Everywhere)</h3>
+        <p class="field-hint">
+          Paste a free <strong>Firebase Realtime Database</strong> URL (e.g. <code>https://my-ai-village-default-rtdb.firebaseio.com</code>) to sync villagers, chats, and memories live across every device.
+        </p>
+        <div class="field">
+          <label for="inp-firebase-url">Firebase Realtime DB URL</label>
+          <input type="url" id="inp-firebase-url" placeholder="https://your-project-default-rtdb.firebaseio.com" />
+        </div>
+        <div class="sync-actions">
+          <button type="button" class="pill-btn pill-primary" id="btn-save-settings">Save &amp; Connect</button>
+          <button type="button" class="pill-btn" id="btn-export-village">Export JSON</button>
+          <label class="pill-btn file-pill">
+            Import JSON
+            <input type="file" id="inp-import-json" accept=".json" hidden />
+          </label>
+        </div>
+        <p class="field-hint" id="sync-status-text">Currently saving locally in this browser.</p>
+      </section>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js?v=1"></script>
+</body>
+</html>
