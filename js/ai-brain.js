@@ -46,7 +46,7 @@ export const ACCESSORIES = [
   'none', 'beanie', 'cap', 'beret', 'glasses', 'sprout', 'headphones', 'scarf', 'crown',
 ];
 
-export const FOUNDING_IDS = new Set(['v_milo', 'v_pip', 'v_nora', 'v_bram', 'v_wren']);
+export const FOUNDING_IDS = new Set(['v_milo', 'v_pip', 'v_nora', 'v_bram']);
 
 export function createFoundingVillagers() {
   const base = [
@@ -85,15 +85,6 @@ export function createFoundingVillagers() {
       home: 'campfire', mood: 'Calm',
       x: -106, y: 185,
       memories: [{ text: 'Fixed the Town Fountain spout so the water arcs higher than ever.', withWhom: 'Village', ts: Date.now() - 2500000 }],
-    },
-    {
-      id: 'v_wren', name: 'Wren', role: 'Painter',
-      bio: 'Minimalist painter who sketches villagers while they chat and loves warm colors.',
-      color: '#8c7399', accessory: 'beret',
-      voice: { mode: 'tts', gender: 'female', pitch: 1.04, rate: 0.97 },
-      home: 'studio', mood: 'Focused',
-      x: -230, y: 150,
-      memories: [{ text: 'Painted a tiny watercolor of the big Town Fountain.', withWhom: 'Pip', ts: Date.now() - 1400000 }],
     },
   ];
 

@@ -135,8 +135,8 @@ function setEngineStatus(msg, busy = false) {
 }
 
 async function detectCachedTier() {
-  // Always prefer Fast (18M) inside AI Village for snappy 1-2s real-time speech!
-  return 'fast';
+  // Always use Studio HD (100M) for crisp, clear voice cloning (never mumbles!)
+  return 'hd';
 }
 
 function ensureMimicWorker() {
@@ -247,8 +247,8 @@ async function synthesizeWithMimic(voiceProfile, text) {
         totalChunks: 1,
         text,
         speakerId: voiceProfile.id,
-        exaggeration: 0.42,
-        lsdSteps: 3,
+        exaggeration: 0.40,
+        lsdSteps: 4,
       },
     });
   });

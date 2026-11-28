@@ -115,12 +115,13 @@ function hydrateVillage(snapshot) {
   if (!snapshot || !Array.isArray(snapshot.villagers) || snapshot.villagers.length === 0) return false;
   const existingMap = new Map(state.villagers.map((v) => [v.id, v]));
 
-  // Keep only the 5 cozy founding NPCs + imported villagers (deduping duplicate imported names, keeping newest!)
+  // Keep the 4 founding NPCs + Landry (auto-removing 'la peace' & duplicate imported names -> 5 total!)
   const importedByName = new Map();
   const kept = [];
   for (const raw of snapshot.villagers) {
     if (raw.isImported) {
       const key = (raw.name || '').trim().toLowerCase();
+      if (key.includes('la peace') || key.includes('lapeace')) continue;
       importedByName.set(key, raw); // latest wins!
     } else if (FOUNDING_IDS.has(raw.id)) {
       kept.push(raw);
