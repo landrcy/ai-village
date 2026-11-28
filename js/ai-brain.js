@@ -38,8 +38,8 @@ export const LANDMARKS = [
 ];
 
 export const ACCENT_COLORS = [
-  '#c96d51', '#6f8a6e', '#5d7c94', '#c99b49',
-  '#b56a7a', '#4e7a78', '#8c7399', '#4f4b45',
+  '#c45335', '#2f7a4d', '#35648c', '#b37416',
+  '#a64968', '#2a7573', '#73538c', '#3c3833',
 ];
 
 export const ACCESSORIES = [
@@ -53,7 +53,7 @@ export function createFoundingVillagers() {
     {
       id: 'v_milo', name: 'Milo', role: 'Baker',
       bio: 'Warm, chatty baker who remembers everyone’s favorite snacks and loves sitting by the fountain.',
-      color: '#c96d51', accessory: 'beanie',
+      color: '#c45335', accessory: 'beanie',
       voice: { mode: 'tts', gender: 'male', pitch: 0.96, rate: 1.0 },
       home: 'bakery', mood: 'Warm',
       x: -222, y: -62,
@@ -62,7 +62,7 @@ export function createFoundingVillagers() {
     {
       id: 'v_pip', name: 'Pip', role: 'Botanist',
       bio: 'Gentle daydreamer who names clouds, tends indoor plants, and loves sitting by Mirror Pond.',
-      color: '#6f8a6e', accessory: 'sprout',
+      color: '#2f7a4d', accessory: 'sprout',
       voice: { mode: 'tts', gender: 'female', pitch: 1.12, rate: 0.97 },
       home: 'cabin', mood: 'Dreamy',
       x: 155, y: 182,
@@ -71,7 +71,7 @@ export function createFoundingVillagers() {
     {
       id: 'v_nora', name: 'Nora', role: 'Archivist',
       bio: 'Sharp, witty keeper of village history who actually remembers what people said earlier.',
-      color: '#5d7c94', accessory: 'glasses',
+      color: '#35648c', accessory: 'glasses',
       voice: { mode: 'tts', gender: 'female', pitch: 1.02, rate: 1.0 },
       home: 'archive', mood: 'Thoughtful',
       x: 240, y: -25,
@@ -80,7 +80,7 @@ export function createFoundingVillagers() {
     {
       id: 'v_bram', name: 'Bram', role: 'Clockmaker',
       bio: 'Dry-humored craftsman who loves campfires, quiet benches, and honest conversation.',
-      color: '#c99b49', accessory: 'cap',
+      color: '#b37416', accessory: 'cap',
       voice: { mode: 'tts', gender: 'male', pitch: 0.88, rate: 0.94 },
       home: 'campfire', mood: 'Calm',
       x: -106, y: 185,

@@ -873,10 +873,13 @@ export function drawStickman(ctx, v, time, { selected = false, controlled = fals
   ctx.restore();
   ctx.restore(); // end squash/stretch
 
-  ctx.font = '600 10.5px "Plus Jakarta Sans", sans-serif';
+  ctx.font = '700 11px "Plus Jakarta Sans", sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillStyle = selected || controlled ? '#22211e' : 'rgba(34, 33, 30, 0.65)';
-  ctx.fillText(v.name, 0, 15);
+  ctx.lineWidth = 2.8;
+  ctx.strokeStyle = 'rgba(248, 244, 236, 0.9)';
+  ctx.strokeText(v.name, 0, 16);
+  ctx.fillStyle = v.color || '#22211e';
+  ctx.fillText(v.name, 0, 16);
   ctx.restore();
 }
 

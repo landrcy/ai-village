@@ -190,35 +190,15 @@ export class FallingTextSystem {
 
   draw(ctx) {
     ctx.save();
-    ctx.font = '600 13px "Plus Jakarta Sans", sans-serif';
+    ctx.font = '700 14px "Plus Jakarta Sans", sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
 
-    // 1. Clean paper speech ribbon while actively talking (100% readable!)
+    // 1. Bubble-free crisp colored words directly above the speaking villager
     for (const p of this.phrases) {
       const anchorX = p.villager.x;
-      const anchorY = p.villager.y - 64;
-
-      if (p.boxAlpha > 0.02) {
-        ctx.save();
-        ctx.globalAlpha = p.boxAlpha * 0.94;
-        ctx.fillStyle = '#faf7f0';
-        ctx.strokeStyle = 'rgba(34, 33, 30, 0.16)';
-        ctx.lineWidth = 1.25;
-        ctx.beginPath();
-        ctx.roundRect(anchorX - p.boxW / 2, anchorY + p.boxTopY, p.boxW, p.boxH, 12);
-        ctx.fill();
-        ctx.stroke();
-
-        // Tiny subtle speaker pointer
-        ctx.beginPath();
-        ctx.moveTo(anchorX - 5, anchorY + p.boxTopY + p.boxH);
-        ctx.lineTo(anchorX, anchorY + p.boxTopY + p.boxH + 6);
-        ctx.lineTo(anchorX + 5, anchorY + p.boxTopY + p.boxH);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-      }
+      const anchorY = p.villager.y - 66;
 
       for (let j = 0; j < p.revealedCount; j++) {
         const c = p.chars[j];
@@ -227,22 +207,25 @@ export class FallingTextSystem {
         ctx.save();
         ctx.translate(anchorX + c.ox, anchorY + c.oy);
         ctx.scale(s, s);
-        ctx.fillStyle = '#22211e';
+        ctx.lineWidth = 3.4;
+        ctx.strokeStyle = 'rgba(248, 244, 236, 0.94)';
+        ctx.strokeText(c.ch, 0, 0);
+        ctx.fillStyle = p.accent || '#22211e';
         ctx.fillText(c.ch, 0, 0);
         ctx.restore();
       }
     }
 
-    // 2. Tumbling, falling letters!
+    // 2. Tumbling, falling letters in the villager's color!
     for (const l of this.letters) {
       ctx.save();
       ctx.globalAlpha = l.alpha;
       ctx.translate(l.x, l.y);
       ctx.rotate(l.rot);
-      ctx.lineWidth = 2.8;
-      ctx.strokeStyle = 'rgba(246, 242, 233, 0.78)';
+      ctx.lineWidth = 3.0;
+      ctx.strokeStyle = 'rgba(248, 244, 236, 0.88)';
       ctx.strokeText(l.ch, 0, 0);
-      ctx.fillStyle = l.bounced ? l.accent : '#2a2824';
+      ctx.fillStyle = l.accent || '#22211e';
       ctx.fillText(l.ch, 0, 0);
       ctx.restore();
     }
