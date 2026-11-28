@@ -15,7 +15,7 @@ export class FallingTextSystem {
     this.letters = [];
   }
 
-  speakPhrase(villager, text, { accent = '#22211e' } = {}) {
+  speakPhrase(villager, text, { accent = '#22211e', durationSec = 0 } = {}) {
     // Release any previous phrase from this villager immediately
     for (const p of this.phrases) {
       if (p.villagerId === villager.id && !p.releasing) {
@@ -57,6 +57,10 @@ export class FallingTextSystem {
       }
     });
 
+    const charStep = durationSec > 0.3 && chars.length > 0
+      ? Math.max(0.014, Math.min(0.055, (durationSec * 0.82) / chars.length))
+      : 0.022;
+
     const phrase = {
       villagerId: villager.id,
       villager,
@@ -68,8 +72,9 @@ export class FallingTextSystem {
       boxAlpha: 1,
       revealedCount: 0,
       revealTimer: 0,
+      charStep,
       age: 0,
-      holdSec: Math.min(7.5, Math.max(3.2, clean.length * 0.072)),
+      holdSec: durationSec > 0 ? durationSec + 0.8 : Math.min(7.5, Math.max(3.2, clean.length * 0.072)),
       releasing: false,
       releaseClock: 0,
       nextDetachIdx: 0,
@@ -96,8 +101,9 @@ export class FallingTextSystem {
 
       // Crisp word-paced typewriter reveal
       p.revealTimer += dt;
-      while (p.revealTimer >= 0.022 && p.revealedCount < p.chars.length) {
-        p.revealTimer -= 0.022;
+      const step = p.charStep || 0.022;
+      while (p.revealTimer >= step && p.revealedCount < p.chars.length) {
+        p.revealTimer -= step;
         p.revealedCount++;
       }
 

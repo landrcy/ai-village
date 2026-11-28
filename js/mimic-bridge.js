@@ -403,7 +403,7 @@ function playBlobWithFlapSync(villager, wavBlob, { onStart, onEnd }) {
     };
 
     audio.onplay = () => {
-      if (!started) { started = true; if (onStart) onStart(); }
+      if (!started) { started = true; if (onStart) onStart(audio.duration || 0); }
       rafId = requestAnimationFrame(tick);
     };
     audio.onended = finish;

@@ -171,14 +171,24 @@ function panTo(wx, wy) {
 async function triggerSpeech(villager, text, { whisperPrefix = '' } = {}) {
   const clean = (text || '').trim();
   if (!clean) return;
+  villager.isThinking = true;
   setWhisper(whisperPrefix ? `${whisperPrefix}: “${clean}”` : `${villager.name}: “${clean}”`, villager.id);
 
-  playPop();
-  state.fallingText.speakPhrase(villager, clean, { accent: villager.color });
+  let shown = false;
+  const showNow = (durationSec = 0) => {
+    if (shown) return;
+    shown = true;
+    villager.isThinking = false;
+    playPop();
+    state.fallingText.speakPhrase(villager, clean, { accent: villager.color, durationSec });
+  };
 
   await speakAsVillager(villager, clean, {
     useMimicEngine: settings.useMimicEngine !== false,
+    onStart: (durationSec) => showNow(durationSec),
     onEnd: () => {
+      villager.isThinking = false;
+      if (!shown) showNow(0);
       setTimeout(() => state.fallingText.releaseFor(villager.id), 900);
     },
   });
@@ -372,8 +382,21 @@ function clamp(v, min, max) {
 /* ==========================================================================
    Canvas, Minimap & Whisper Pointer Controls
    ========================================================================== */
+let draggedVillager = null;
+let dragGrabDist = 0;
+
 canvas.addEventListener('pointerdown', (e) => {
   unlockAudio();
+  const w = screenToWorld(e.clientX, e.clientY);
+  const hit = findVillagerAt(w.x, w.y);
+  if (hit) {
+    draggedVillager = hit;
+    dragGrabDist = 0;
+    camera.dragStartX = e.clientX;
+    camera.dragStartY = e.clientY;
+    return;
+  }
+
   camera.dragging = true;
   camera.targetX = null;
   camera.targetY = null;
@@ -385,6 +408,32 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 window.addEventListener('pointermove', (e) => {
+  if (draggedVillager) {
+    const dx = e.clientX - camera.dragStartX;
+    const dy = e.clientY - camera.dragStartY;
+    dragGrabDist = Math.hypot(dx, dy);
+    if (dragGrabDist > 7) {
+      if (!draggedVillager.isPickedUp) {
+        draggedVillager.isPickedUp = true;
+        playPop();
+        canvas.style.cursor = 'grabbing';
+      }
+      const w = screenToWorld(e.clientX, e.clientY);
+      const safe = avoidPond(
+        clamp(w.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+        clamp(w.y + 18, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
+      );
+      if (Math.abs(safe.x - draggedVillager.x) > 1.5) {
+        draggedVillager.facing = safe.x >= draggedVillager.x ? 1 : -1;
+      }
+      draggedVillager.x = safe.x;
+      draggedVillager.y = safe.y;
+      draggedVillager.targetX = safe.x;
+      draggedVillager.targetY = safe.y;
+    }
+    return;
+  }
+
   if (camera.dragging) {
     const dx = e.clientX - camera.dragStartX;
     const dy = e.clientY - camera.dragStartY;
@@ -395,11 +444,46 @@ window.addEventListener('pointermove', (e) => {
     const w = screenToWorld(e.clientX, e.clientY);
     const hit = findVillagerAt(w.x, w.y);
     state.hoveredId = hit ? hit.id : null;
-    canvas.style.cursor = hit ? 'pointer' : 'grab';
+    canvas.style.cursor = hit ? 'grab' : 'default';
   }
 });
 
 window.addEventListener('pointerup', (e) => {
+  if (draggedVillager) {
+    const v = draggedVillager;
+    draggedVillager = null;
+    canvas.style.cursor = 'default';
+
+    if (v.isPickedUp) {
+      v.isPickedUp = false;
+      playSfx('tap', { volume: 0.35 });
+      persistNow();
+
+      // Tomodachi Life magic: if dropped right next to another villager, make them chat!
+      const neighbor = state.villagers.find(
+        (other) => other.id !== v.id && Math.hypot(other.x - v.x, other.y - v.y) < 105
+      );
+      if (neighbor && !getActiveSpeakerId()) {
+        v.facing = neighbor.x >= v.x ? 1 : -1;
+        neighbor.facing = v.x >= neighbor.x ? 1 : -1;
+        (async () => {
+          const line = await generateVillageBanter(v, neighbor, state.villagers, settings);
+          adjustBond(v, neighbor.name, 3);
+          adjustBond(neighbor, v.name, 3);
+          addMemory(neighbor, `${v.name} dropped right next to me and said: "${line}"`, v.name);
+          persistNow();
+          await triggerSpeech(v, line, { whisperPrefix: `${v.name} → ${neighbor.name}` });
+        })();
+      } else if (!getActiveSpeakerId()) {
+        const place = nearestLandmark(v).name;
+        triggerSpeech(v, `Whoa! Thanks for the lift over to ${place}!`);
+      }
+    } else if (dragGrabDist <= 7) {
+      openChatPanel(v.id);
+    }
+    return;
+  }
+
   if (!camera.dragging) return;
   camera.dragging = false;
   if (camera.movedDist < 6) {

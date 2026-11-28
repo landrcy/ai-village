@@ -673,15 +673,17 @@ export function drawStickman(ctx, v, time, { selected = false, controlled = fals
   ctx.translate(v.x, v.y);
   ctx.scale(scale, scale);
 
-  const moving = Math.hypot((v.targetX ?? v.x) - v.x, (v.targetY ?? v.y) - v.y) > 3;
-  const stride = moving ? Math.sin(v.walkPhase || 0) : 0;
-  const bob = moving ? Math.abs(Math.cos(v.walkPhase || 0)) * 2.6 : Math.sin(time * 2.4 + (v.x || 0) * 0.05) * 0.9;
+  const picked = !!v.isPickedUp;
+  const liftY = picked ? 20 : 0;
+  const moving = !picked && Math.hypot((v.targetX ?? v.x) - v.x, (v.targetY ?? v.y) - v.y) > 3;
+  const stride = picked ? Math.sin(time * 16) * 0.85 : (moving ? Math.sin(v.walkPhase || 0) : 0);
+  const bob = picked ? Math.sin(time * 8) * 1.4 : (moving ? Math.abs(Math.cos(v.walkPhase || 0)) * 2.6 : Math.sin(time * 2.4 + (v.x || 0) * 0.05) * 0.9);
   const dir = v.facing >= 0 ? 1 : -1;
 
-  // Ground shadow
-  ctx.fillStyle = 'rgba(34, 33, 30, 0.14)';
+  // Ground shadow (shrinks softly when lifted!)
+  ctx.fillStyle = picked ? 'rgba(34, 33, 30, 0.09)' : 'rgba(34, 33, 30, 0.14)';
   ctx.beginPath();
-  ctx.ellipse(0, 2, 12, 4.5, 0, 0, Math.PI * 2);
+  ctx.ellipse(0, 2, picked ? 9 : 12, picked ? 3.2 : 4.5, 0, 0, Math.PI * 2);
   ctx.fill();
 
   // Subtle animated ring when speaking!
@@ -704,9 +706,9 @@ export function drawStickman(ctx, v, time, { selected = false, controlled = fals
     ctx.stroke();
   }
 
-  const hipY = -16 - bob;
-  const shoulderY = -31 - bob;
-  const headY = -44 - bob;
+  const hipY = -16 - bob - liftY;
+  const shoulderY = -31 - bob - liftY;
+  const headY = -44 - bob - liftY;
   const headR = 12.5;
 
   ctx.strokeStyle = '#22211e';
@@ -714,10 +716,10 @@ export function drawStickman(ctx, v, time, { selected = false, controlled = fals
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Legs
+  // Legs (dangle & kick playfully when picked up like Tomodachi Life!)
   ctx.beginPath();
-  ctx.moveTo(0, hipY); ctx.lineTo(-stride * 7 - 2.5, 0);
-  ctx.moveTo(0, hipY); ctx.lineTo(stride * 7 + 2.5, 0);
+  ctx.moveTo(0, hipY); ctx.lineTo(-stride * 7 - 2.5, -liftY);
+  ctx.moveTo(0, hipY); ctx.lineTo(stride * 7 + 2.5, -liftY);
   ctx.stroke();
 
   // Torso
@@ -725,12 +727,31 @@ export function drawStickman(ctx, v, time, { selected = false, controlled = fals
   ctx.moveTo(0, hipY); ctx.lineTo(0, shoulderY);
   ctx.stroke();
 
-  // Arms
+  // Arms (flail up playfully when picked up!)
   const talkWave = v.isSpeaking ? Math.sin(time * 11) * 4.5 : 0;
   ctx.beginPath();
-  ctx.moveTo(0, shoulderY + 3); ctx.lineTo(-8 - stride * 4, shoulderY + 13 - talkWave * 0.5);
-  ctx.moveTo(0, shoulderY + 3); ctx.lineTo(8 + stride * 4, shoulderY + 13 + talkWave);
+  if (picked) {
+    const flail = Math.sin(time * 18) * 3.5;
+    ctx.moveTo(0, shoulderY + 3); ctx.lineTo(-10, shoulderY - 6 + flail);
+    ctx.moveTo(0, shoulderY + 3); ctx.lineTo(10, shoulderY - 6 - flail);
+  } else {
+    ctx.moveTo(0, shoulderY + 3); ctx.lineTo(-8 - stride * 4, shoulderY + 13 - talkWave * 0.5);
+    ctx.moveTo(0, shoulderY + 3); ctx.lineTo(8 + stride * 4, shoulderY + 13 + talkWave);
+  }
   ctx.stroke();
+
+  // Subtle animated thinking dots while MIMIC clones their voice
+  if (v.isThinking && !v.isSpeaking) {
+    ctx.save();
+    for (let i = 0; i < 3; i++) {
+      const bounce = Math.sin(time * 6 - i * 0.7) * 2.5;
+      ctx.fillStyle = 'rgba(34, 33, 30, 0.55)';
+      ctx.beginPath();
+      ctx.arc(-6 + i * 6, headY - 22 + bounce, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
 
   if (v.accessory === 'scarf') {
     ctx.fillStyle = v.color;
