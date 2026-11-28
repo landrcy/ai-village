@@ -21,9 +21,9 @@ export const SEATS = [
   // Bakery café chairs
   { id: 'cafe_1',      x: -222, y: -62, facing: 1,  label: 'Bakery Café' },
   { id: 'cafe_2',      x: -188, y: -62, facing: -1, label: 'Bakery Café' },
-  // Pond bench
-  { id: 'pond_1',      x: 155,  y: 182, facing: 1,  label: 'Pond Bench' },
-  { id: 'pond_2',      x: 183,  y: 182, facing: -1, label: 'Pond Bench' },
+  // Pond bench (cleanly outside Mirror Pond shore!)
+  { id: 'pond_1',      x: 112,  y: 184, facing: 1,  label: 'Pond Bench' },
+  { id: 'pond_2',      x: 138,  y: 184, facing: -1, label: 'Pond Bench' },
 ];
 
 export const LANDMARKS = [
@@ -65,7 +65,7 @@ export function createFoundingVillagers() {
       color: '#2f7a4d', accessory: 'sprout',
       voice: { mode: 'tts', gender: 'female', pitch: 1.12, rate: 0.97 },
       home: 'cabin', mood: 'Dreamy',
-      x: 155, y: 182,
+      x: 112, y: 184,
       memories: [{ text: 'Found a four-leaf clover by the fountain and pressed it into Nora’s ledger.', withWhom: 'Nora', ts: Date.now() - 3200000 }],
     },
     {
@@ -172,17 +172,118 @@ export function nearestLandmark(v) {
   return best;
 }
 
+/* ==========================================================================
+   Real On-Device AI Brain (SmolLM2-360M-Instruct Worker — Zero API Keys!)
+   ========================================================================== */
+let llmWorker = null;
+let llmReady = false;
+let llmFailed = false;
+let llmReqSeq = 1;
+const llmPending = new Map();
+let brainStatusCb = null;
+
+export function onBrainStatus(cb) {
+  brainStatusCb = cb;
+}
+
+export function isLocalBrainReady() {
+  return llmReady;
+}
+
+export function initLocalBrain() {
+  if (llmWorker || llmFailed) return;
+  try {
+    llmWorker = new Worker(new URL('./llm-worker.js', import.meta.url), { type: 'module' });
+    llmWorker.addEventListener('message', (e) => {
+      const { type, data } = e.data || {};
+      if (type === 'llm:status') {
+        if (brainStatusCb) brainStatusCb(data.message, data.busy);
+      } else if (type === 'llm:ready') {
+        llmReady = true;
+        if (brainStatusCb) brainStatusCb('On-device AI Brain ready', false);
+      } else if (type === 'llm:result') {
+        const p = llmPending.get(data.requestId);
+        if (p) { llmPending.delete(data.requestId); p.resolve(data.text); }
+      } else if (type === 'llm:error') {
+        if (data?.requestId && llmPending.has(data.requestId)) {
+          const p = llmPending.get(data.requestId);
+          llmPending.delete(data.requestId);
+          p.reject(new Error(data.message));
+        } else {
+          llmFailed = true;
+          if (brainStatusCb) brainStatusCb('', false);
+        }
+      }
+    });
+    llmWorker.postMessage({ type: 'load' });
+  } catch (_) {
+    llmFailed = true;
+  }
+}
+
+function buildSystemPrompt(villager, allVillagers, place) {
+  const mems = (villager.memories || []).slice(0, 6).map((m) => `- ${m.text}`).join('\n') || '- Just enjoying the village.';
+  const nearby = allVillagers
+    .filter((x) => x.id !== villager.id && x.insideHouseId === villager.insideHouseId && Math.hypot(x.x - villager.x, x.y - villager.y) < 190)
+    .map((x) => `${x.name} (${x.role}${x.isSitting ? ', sitting' : ''})`)
+    .join(', ');
+  const posture = villager.isSitting ? 'currently sitting down and relaxing' : 'walking around';
+  return [
+    `You are ${villager.name}, the ${villager.role} in a cozy minimalist village called AI Village.`,
+    `Personality: ${villager.bio}`,
+    `Current state: ${posture} near ${place}. Mood: ${villager.mood}.`,
+    nearby ? `People right next to you: ${nearby}.` : 'You are currently alone.',
+    `Your memories:\n${mems}`,
+    `Respond naturally like a real, witty, thoughtful friend in 1-2 short spoken sentences (under 24 words). Directly answer what was just said. Never use asterisks, emojis, or robotic phrasing.`,
+  ].join('\n');
+}
+
+async function callLocalLLM(villager, messages, maxTokens = 44) {
+  if (!llmWorker || !llmReady) return null;
+  const requestId = 'llm_' + (llmReqSeq++);
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      llmPending.delete(requestId);
+      resolve(null);
+    }, 12000);
+    llmPending.set(requestId, {
+      resolve: (txt) => { clearTimeout(timer); resolve(txt); },
+      reject: (err) => { clearTimeout(timer); reject(err); },
+    });
+    llmWorker.postMessage({ type: 'generate', data: { requestId, messages, maxTokens } });
+  });
+}
+
 export async function generateDirectReply(villager, userText, allVillagers, settings, speakerLabel = 'You') {
   extractUserFacts(villager, userText, speakerLabel);
   const place = nearestLandmark(villager).name;
 
+  // 1. Cloud LLM if API key configured
   if (settings?.brainMode && settings.brainMode !== 'hybrid' && settings.apiKey) {
     try {
       const llmReply = await callCloudLLM(villager, userText, allVillagers, settings, place, speakerLabel);
       if (llmReply) return llmReply;
     } catch (err) {
-      console.warn('Cloud LLM fallback to local memory engine:', err);
+      console.warn('Cloud LLM fallback:', err);
     }
+  }
+
+  // 2. Real On-Device AI LLM (SmolLM2-360M-Instruct) when loaded!
+  if (llmReady) {
+    try {
+      const sys = buildSystemPrompt(villager, allVillagers, place);
+      const historyMsgs = (villager.chatHistory || []).slice(-6).map((m) => ({
+        role: m.from === 'user' ? 'user' : 'assistant',
+        content: m.text,
+      }));
+      const msgs = [
+        { role: 'system', content: sys },
+        ...historyMsgs,
+        { role: 'user', content: `${speakerLabel} says: "${userText}"` },
+      ];
+      const aiReply = await callLocalLLM(villager, msgs, 48);
+      if (aiReply && aiReply.length > 3) return aiReply;
+    } catch (_) {}
   }
 
   return buildSmartLocalReply(villager, userText, allVillagers, place, speakerLabel);
@@ -190,8 +291,10 @@ export async function generateDirectReply(villager, userText, allVillagers, sett
 
 export async function generateConversation(a, b, allVillagers, settings, { droppedTogether = false, turns = 3 } = {}) {
   const place = nearestLandmark(a).name;
+  const useCloud = settings?.brainMode && settings.brainMode !== 'hybrid' && settings.apiKey;
 
-  if (settings?.brainMode && settings.brainMode !== 'hybrid' && settings.apiKey) {
+  // Use Cloud LLM OR Real On-Device AI LLM for dynamic, genuinely unscripted multi-turn conversations!
+  if (useCloud || llmReady) {
     try {
       const lines = [];
       let prevText = '';
@@ -200,11 +303,18 @@ export async function generateConversation(a, b, allVillagers, settings, { dropp
         const lst = i % 2 === 0 ? b : a;
         const prompt = i === 0
           ? (droppedTogether
-              ? `You were just playfully picked up and dropped next to ${lst.name} (${lst.role}) near ${place}. Start a natural, funny or cozy chat in 1 short sentence (max 15 words).`
-              : `You bump into ${lst.name} (${lst.role}) near ${place}. Start a natural casual chat in 1 short sentence (max 15 words).`)
-          : `${lst.name} just said to you: "${prevText}". Reply naturally in 1 short spoken sentence (max 15 words).`;
-        const reply = await callCloudLLM(spk, prompt, allVillagers, settings, place, lst.name, true);
-        if (!reply) break;
+              ? `You were just playfully picked up and dropped next to ${lst.name} (${lst.role}) near ${place}. Say something specific, funny, or warm to ${lst.name} in 1 short sentence.`
+              : `You run into ${lst.name} (${lst.role}) near ${place}. Start a genuine, specific conversation about your day, ${place}, or a curiosity in 1 short sentence.`)
+          : `${lst.name} just said to you: "${prevText}". Reply directly and thoughtfully to what ${lst.name} just said in 1 short sentence.`;
+
+        let reply = null;
+        if (useCloud) {
+          reply = await callCloudLLM(spk, prompt, allVillagers, settings, place, lst.name, true);
+        } else {
+          const sys = buildSystemPrompt(spk, allVillagers, place);
+          reply = await callLocalLLM(spk, [{ role: 'system', content: sys }, { role: 'user', content: prompt }], 38);
+        }
+        if (!reply || reply.length < 4) break;
         lines.push({ speaker: spk, listener: lst, text: reply });
         prevText = reply;
       }

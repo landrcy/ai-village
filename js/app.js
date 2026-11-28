@@ -16,6 +16,9 @@ import {
   nearestLandmark,
   generateDirectReply,
   generateConversation,
+  initLocalBrain,
+  onBrainStatus,
+  isLocalBrainReady,
 } from './ai-brain.js';
 import { renderVillage, renderMinimap, drawStickman, WORLD_BOUNDS, INTERIOR_SEATS } from './village-renderer.js';
 import { FallingTextSystem } from './falling-text.js';
@@ -178,7 +181,8 @@ function persistNow() {
 function updateMeta() {
   const el = document.getElementById('village-meta');
   const syncWord = isCloudConnected() ? 'Shared Live' : 'Local';
-  el.textContent = `${state.villagers.length} villagers · ${syncWord}`;
+  const aiWord = isLocalBrainReady() ? ' · AI Brain Ready' : '';
+  el.textContent = `${state.villagers.length} villagers · ${syncWord}${aiWord}`;
 }
 
 function setWhisper(text, speakerId = null) {
@@ -408,24 +412,76 @@ function updatePuffs(dt) {
   }
 }
 
+const OBSTACLES = [
+  { x: 0,    y: 10,   rx: 60, ry: 31 },  // Big Fountain pool (leaves rim seats at +/-66, +/-42 clear!)
+  { x: 210,  y: 175,  rx: 56, ry: 30 },  // Mirror Pond (leaves Pond Bench at 112..138 clear!)
+  { x: -65,  y: 185,  rx: 20, ry: 12 },  // Campfire flames (leaves log benches at -106 & -24 clear!)
+  { x: 0,    y: -215, rx: 28, ry: 18 },  // Windmill tower
+  ...HOUSES.map((h) => ({ x: h.x, y: h.y + 4, rx: h.w * 0.52, ry: h.h * 0.44 })),
+];
+
 function avoidObstacles(x, y) {
-  // Keep villagers out of the big central fountain pool (0, 10)
-  const fx = x / 62;
-  const fy = (y - 10) / 33;
-  const fd = Math.hypot(fx, fy);
-  if (fd < 1.0 && fd > 0.001) {
-    x = (fx / fd) * 65;
-    y = 10 + (fy / fd) * 35;
-  }
-  // Keep villagers out of Mirror Pond (210, 175)
-  const px = (x - 210) / 64;
-  const py = (y - 175) / 34;
-  const pd = Math.hypot(px, py);
-  if (pd < 1.0 && pd > 0.001) {
-    x = 210 + (px / pd) * 66;
-    y = 175 + (py / pd) * 36;
+  for (const ob of OBSTACLES) {
+    const dx = (x - ob.x) / ob.rx;
+    const dy = (y - ob.y) / ob.ry;
+    const d = Math.hypot(dx, dy);
+    if (d < 1.0 && d > 0.0001) {
+      x = ob.x + (dx / d) * (ob.rx + 2);
+      y = ob.y + (dy / d) * (ob.ry + 2);
+    }
   }
   return { x, y };
+}
+
+/**
+ * Smooth steering with tangent obstacle avoidance + personal-space separation
+ * so villagers glide around ponds, benches, houses, and each other without ever glitching!
+ */
+function computeSteeredVelocity(v, targetX, targetY, baseSpeed) {
+  const toX = targetX - v.x;
+  const toY = targetY - v.y;
+  const dist = Math.hypot(toX, toY);
+  if (dist < 0.001) return { vx: 0, vy: 0 };
+
+  let dirX = toX / dist;
+  let dirY = toY / dist;
+
+  // 1. Look ahead & steer smoothly around obstacles along their tangent
+  for (const ob of OBSTACLES) {
+    const padX = ob.rx + 14;
+    const padY = ob.ry + 12;
+    const relX = (v.x + dirX * 18 - ob.x) / padX;
+    const relY = (v.y + dirY * 18 - ob.y) / padY;
+    const d = Math.hypot(relX, relY);
+    if (d < 1.15 && d > 0.001) {
+      const pushX = relX / d;
+      const pushY = relY / d;
+      const strength = (1.15 - d) * 1.9;
+      // Pick the tangent side that aligns better with our goal direction!
+      const t1x = -pushY, t1y = pushX;
+      const t2x = pushY, t2y = -pushX;
+      const useT1 = (t1x * dirX + t1y * dirY) >= (t2x * dirX + t2y * dirY);
+      dirX += (pushX * 0.75 + (useT1 ? t1x : t2x) * 1.15) * strength;
+      dirY += (pushY * 0.75 + (useT1 ? t1y : t2y) * 1.15) * strength;
+    }
+  }
+
+  // 2. Personal-space awareness around other villagers
+  for (const other of state.villagers) {
+    if (other.id === v.id || other.insideHouseId !== v.insideHouseId || other.isPickedUp) continue;
+    const ox = v.x - other.x;
+    const oy = v.y - other.y;
+    const od = Math.hypot(ox, oy);
+    if (od < 34 && od > 0.01) {
+      const rep = ((34 - od) / 34) * 1.1;
+      dirX += (ox / od) * rep;
+      dirY += (oy / od) * rep;
+    }
+  }
+
+  const norm = Math.hypot(dirX, dirY) || 1;
+  const speed = dist < 24 ? Math.max(20, baseSpeed * (dist / 24)) : baseSpeed;
+  return { vx: (dirX / norm) * speed, vy: (dirY / norm) * speed };
 }
 
 function updateVillagers(dt) {
@@ -436,10 +492,8 @@ function updateVillagers(dt) {
     const target = v.isSpeaking ? v.mouthTarget : 0;
     v.mouthAngle += (target - v.mouthAngle) * Math.min(1, dt * 20);
 
-    // NEVER wander away while picked up, selected, or in an active conversation!
     if (v.isPickedUp || v.inConversation) continue;
 
-    // Villager hanging out inside a house occasionally steps back outside
     if (v.insideHouseId) {
       if (v.id !== state.selectedId && v.id !== state.controlledId) {
         v.idleTimer -= dt;
@@ -451,7 +505,6 @@ function updateVillagers(dt) {
       continue;
     }
 
-    // Player-controlled WASD movement
     if (v.id === state.controlledId) {
       let mx = 0, my = 0;
       if (state.keys.has('KeyW') || state.keys.has('ArrowUp')) my -= 1;
@@ -485,24 +538,40 @@ function updateVillagers(dt) {
     const dy = v.targetY - v.y;
     const dist = Math.hypot(dx, dy);
 
-    if (dist > 3) {
+    if (dist > 4) {
       v.isSitting = false;
       const baseSpeed = v.id === state.controlledId ? 148 : 56;
-      // Smooth ease-out slowdown as they arrive at their destination!
-      const speed = dist < 24 ? Math.max(22, baseSpeed * (dist / 24)) : baseSpeed;
+      const { vx, vy } = computeSteeredVelocity(v, v.targetX, v.targetY, baseSpeed);
+      const prevX = v.x, prevY = v.y;
       const safe = avoidObstacles(
-        v.x + (dx / dist) * Math.min(dist, speed * dt),
-        v.y + (dy / dist) * Math.min(dist, speed * dt)
+        clamp(v.x + vx * dt, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+        clamp(v.y + vy * dt, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
       );
       v.x = safe.x; v.y = safe.y;
-      if (Math.abs(dx) > 1.5) v.facing = dx > 0 ? 1 : -1;
+      if (Math.abs(v.x - prevX) > 0.25) v.facing = (v.x - prevX) > 0 ? 1 : -1;
+
+      // Stuck detector: if blocked for >1.4s, gracefully abandon target & pick a clean spot
+      const moved = Math.hypot(v.x - prevX, v.y - prevY);
+      if (moved < 0.25) {
+        v.stuckTimer = (v.stuckTimer || 0) + dt;
+        if (v.stuckTimer > 1.4) {
+          v.stuckTimer = 0;
+          v.seatId = null;
+          v.targetX = v.x;
+          v.targetY = v.y;
+          v.idleTimer = 0.5;
+        }
+      } else {
+        v.stuckTimer = 0;
+      }
+
       const prevPhase = v.walkPhase;
       v.walkPhase += dt * (v.id === state.controlledId ? 10 : 7.8);
       if (Math.floor(prevPhase / Math.PI) !== Math.floor(v.walkPhase / Math.PI) && Math.random() < 0.45) {
         spawnPuff(v.x, v.y, 1);
       }
     } else {
-      // Arrived at a seat? Sit right down!
+      v.stuckTimer = 0;
       if (v.seatId && !v.isSitting) {
         const seat = SEATS.find((s) => s.id === v.seatId);
         if (seat) {
@@ -520,7 +589,6 @@ function updateVillagers(dt) {
           v.seatId = null;
           const roll = Math.random();
           if (roll < 0.45) {
-            // Walk over to an open seat (fountain rim, campfire log, café, pond bench)!
             const freeSeats = SEATS.filter((s) => !state.villagers.some((o) => o.seatId === s.id));
             if (freeSeats.length) {
               const pickSeat = freeSeats[Math.floor(Math.random() * freeSeats.length)];
@@ -531,7 +599,6 @@ function updateVillagers(dt) {
               continue;
             }
           } else if (roll < 0.56) {
-            // Occasionally pop inside a house to hang out!
             const h = HOUSES[Math.floor(Math.random() * HOUSES.length)];
             if (state.villagers.filter((x) => x.insideHouseId === h.id).length < 2) {
               sendVillagerIntoHouse(v, h);
@@ -1490,12 +1557,24 @@ onMimicEngineStatus((msg, busy) => {
   }
 });
 
+onBrainStatus((msg, busy) => {
+  updateMeta();
+  const toast = document.getElementById('mimic-toast');
+  const toastText = document.getElementById('mimic-toast-text');
+  if (busy && msg) {
+    toastText.textContent = msg;
+    toast.hidden = false;
+  } else {
+    toast.hidden = true;
+  }
+});
+
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 /* ==========================================================================
-   Bootstrap Village + Pre-Warm Imported MIMIC Voices Immediately!
+   Bootstrap Village + Pre-Warm Real On-Device AI Brain & MIMIC Voices!
    ========================================================================== */
 async function boot() {
   const saved = loadLocalVillage();
@@ -1516,7 +1595,10 @@ async function boot() {
     );
   }
 
-  // Pre-warm Fast 18M ONNX worker & pre-encode any imported MIMIC voices right away!
+  // Wake up real on-device SmolLM2-360M AI Brain in the background!
+  initLocalBrain();
+
+  // Pre-warm Studio HD voice worker & pre-encode any imported MIMIC voices!
   if (settings.useMimicEngine !== false) {
     prewarmMimicVoices(state.villagers);
   }

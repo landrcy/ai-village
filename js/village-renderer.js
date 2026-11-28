@@ -503,12 +503,12 @@ function drawPondAndBench(ctx, x, y, time) {
   ctx.stroke();
   ctx.globalAlpha = 1;
 
-  // Sittable wooden park bench beside the pond (155..183, 182)
+  // Sittable wooden park bench cleanly on the grass beside the pond (112..138, 184)
   ctx.fillStyle = '#c8aa83';
   ctx.strokeStyle = '#2c2a26';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.roundRect(144, 174, 50, 12, 3);
+  ctx.roundRect(100, 176, 50, 12, 3);
   ctx.fill(); ctx.stroke();
   ctx.restore();
 }
