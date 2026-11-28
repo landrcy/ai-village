@@ -237,17 +237,153 @@ export async function generateDirectReply(villager, userText, allVillagers, sett
 }
 
 export async function generateVillageBanter(speaker, listener, allVillagers, settings) {
-  const place = nearestLandmark(speaker).name;
+  const turns = await generateConversation(speaker, listener, allVillagers, settings, { turns: 1 });
+  return turns[0]?.text || `Hey ${listener.name}, good seeing you!`;
+}
 
+/**
+ * Generates a natural 2-3 turn back-and-forth conversation between villagers `a` and `b`.
+ * Uses Cloud LLM if configured, otherwise rich personality-, landmark-, and memory-aware scripts.
+ */
+export async function generateConversation(a, b, allVillagers, settings, { droppedTogether = false, turns = 3 } = {}) {
+  const place = nearestLandmark(a).name;
+
+  // Cloud LLM multi-turn dialogue when API key is configured
   if (settings?.brainMode && settings.brainMode !== 'hybrid' && settings.apiKey) {
     try {
-      const prompt = `You are bumping into ${listener.name} (${listener.role}) near ${place}. Say ONE short, natural, funny or cozy remark (max 15 words) to ${listener.name}.`;
-      const llmReply = await callCloudLLM(speaker, prompt, allVillagers, settings, place, listener.name, true);
-      if (llmReply) return llmReply;
+      const lines = [];
+      let prevText = '';
+      for (let i = 0; i < turns; i++) {
+        const spk = i % 2 === 0 ? a : b;
+        const lst = i % 2 === 0 ? b : a;
+        const prompt = i === 0
+          ? (droppedTogether
+              ? `You were just playfully picked up and dropped next to ${lst.name} (${lst.role}) near ${place}. Start a natural, funny or cozy chat with ${lst.name} in 1 short sentence (max 16 words).`
+              : `You bump into ${lst.name} (${lst.role}) near ${place}. Start a natural casual chat in 1 short sentence (max 16 words).`)
+          : `${lst.name} just said to you: "${prevText}". Reply naturally in 1 short spoken sentence (max 16 words) staying in character.`;
+        const reply = await callCloudLLM(spk, prompt, allVillagers, settings, place, lst.name, true);
+        if (!reply) break;
+        lines.push({ speaker: spk, listener: lst, text: reply });
+        prevText = reply;
+      }
+      if (lines.length > 0) return lines;
     } catch (_) {}
   }
 
-  return buildLocalBanter(speaker, listener, place);
+  return buildNaturalLocalConversation(a, b, place, { droppedTogether, turns });
+}
+
+function buildNaturalLocalConversation(a, b, place, { droppedTogether = false, turns = 3 } = {}) {
+  const bond = a.bonds?.[b.name] ?? 50;
+  const aRole = (a.role || 'villager').toLowerCase();
+  const bRole = (b.role || 'villager').toLowerCase();
+
+  // Check if either villager has a juicy real memory from the user or another villager!
+  const memA = (a.memories || []).find((m) => m.withWhom !== 'Village' && m.withWhom !== b.name && !m.text.includes('dropped right next'));
+  const memB = (b.memories || []).find((m) => m.withWhom !== 'Village' && m.withWhom !== a.name && !m.text.includes('dropped right next'));
+
+  const scripts = [];
+
+  if (droppedTogether) {
+    scripts.push(
+      [
+        `Whoa — did I just get air-dropped right next to you, ${b.name}?`,
+        `Haha, apparently! Honestly I'm not even mad, ${place} is way better with company.`,
+        `Fair enough. So what's the latest ${bRole} news?`,
+      ],
+      [
+        `Okay, hi ${b.name}! That was a very sudden teleport to ${place}.`,
+        `You stuck the landing though. Nine out of ten, ${a.name}.`,
+        `I'll take it. Wanna just hang out here for a bit?`,
+      ],
+      [
+        `Hey ${b.name}! Guess someone really wanted us to talk.`,
+        `I mean, we haven't caught up since earlier anyway! How's the ${aRole} life treating you?`,
+        `Pretty cozy, honestly. Being around ${place} always helps.`,
+      ],
+      [
+        `Oof — landed right by ${b.name}! Sorry if I startled you.`,
+        `Not at all, ${a.name}. I was literally just standing here thinking about nothing.`,
+        `Well now we can think about nothing together. Much better.`,
+      ]
+    );
+  }
+
+  if (memA) {
+    const cleanMem = memA.text.replace(/^["']|["']$/g, '');
+    scripts.push([
+      `Oh hey ${b.name}, I meant to tell you — ${cleanMem.charAt(0).toLowerCase()}${cleanMem.slice(1)}`,
+      `Wait, seriously? That's actually kind of awesome, ${a.name}.`,
+      `Right? Stuff like that is why I love living in AI Village.`,
+    ]);
+  }
+
+  if (memB) {
+    const cleanMem = memB.text.replace(/^["']|["']$/g, '');
+    scripts.push([
+      `Hey ${b.name}, anything interesting happen to you today?`,
+      `Actually yeah — ${cleanMem.charAt(0).toLowerCase()}${cleanMem.slice(1)}`,
+      `No way! You always get the best stories around ${place}.`,
+    ]);
+  }
+
+  // Natural everyday cozy / witty Tomodachi Life-style chats
+  scripts.push(
+    [
+      `Hey ${b.name}, random question — do you ever wonder where the falling letters go after they hit the grass?`,
+      `I like to think they turn into tiny thoughts for the trees, ${a.name}.`,
+      `Okay that's weirdly poetic for a ${bRole}. I'm keeping that.`,
+    ],
+    [
+      `You look pretty relaxed over here near ${place}, ${b.name}.`,
+      `Trying my best, ${a.name}. Honestly this breeze makes it impossible to be stressed.`,
+      `True. Let's just stay right here and pretend we're very busy.`,
+    ],
+    [
+      `Psst, ${b.name} — between us, what's the best spot in the whole village?`,
+      `Easy, ${place}. Though Milo's bakery smells way too good in the morning.`,
+      `Hard to argue with warm cinnamon rolls, honestly.`,
+    ],
+    [
+      `Hey ${b.name}! I feel like I've been walking in circles all day.`,
+      `Same, ${a.name}. Half the time I forget why I walked over to ${place} in the first place.`,
+      `Glad it's not just me! At least the view is nice.`,
+    ],
+    [
+      `So ${b.name}, if you could add one silly thing to AI Village, what would it be?`,
+      `Probably a giant hammock right next to Mirror Pond. What about you, ${a.name}?`,
+      `A slide coming straight down from Windmill Hill. Zero hesitation.`,
+    ],
+    [
+      `${b.name}! Good timing — I needed a second opinion from a real ${bRole}.`,
+      `Uh oh, that sounds serious. Hit me with it, ${a.name}.`,
+      `Is it too early for a second snack, or is time basically made up here?`,
+    ],
+    [
+      `Hey ${b.name}, do you think our heads look funny when we talk?`,
+      `Only when we get really excited, ${a.name}. It's kind of our signature look though.`,
+      `Fair point. Very expressive, very aerodynamic.`,
+    ]
+  );
+
+  if (bond >= 62) {
+    scripts.push([
+      `Always good bumping into you, ${b.name}.`,
+      `Likewise, ${a.name}! Feels like you're one of my favorite people around ${place}.`,
+      `Aw, don't make me blush. Same here, ${b.name}.`,
+    ]);
+  }
+
+  const chosen = pick(scripts);
+  const result = [];
+  for (let i = 0; i < Math.min(turns, chosen.length); i++) {
+    result.push({
+      speaker: i % 2 === 0 ? a : b,
+      listener: i % 2 === 0 ? b : a,
+      text: chosen[i],
+    });
+  }
+  return result;
 }
 
 async function callCloudLLM(villager, userMsg, allVillagers, settings, place, partnerName, isBanter = false) {

@@ -13,7 +13,7 @@ import {
   adjustBond,
   nearestLandmark,
   generateDirectReply,
-  generateVillageBanter,
+  generateConversation,
 } from './ai-brain.js';
 import { renderVillage, renderMinimap, drawStickman, WORLD_BOUNDS } from './village-renderer.js';
 import { FallingTextSystem } from './falling-text.js';
@@ -331,15 +331,55 @@ function updateVillagers(dt) {
   }
 }
 
+let conversationToken = 0;
+
+async function runVillagerConversation(a, b, { droppedTogether = false, turns = 3 } = {}) {
+  const myToken = ++conversationToken;
+  stopAllSpeech();
+
+  // Gently position them facing each other at a comfortable chat spacing
+  a.facing = b.x >= a.x ? 1 : -1;
+  b.facing = a.x >= b.x ? 1 : -1;
+  a.targetX = a.x; a.targetY = a.y;
+  b.targetX = b.x; b.targetY = b.y;
+  a.idleTimer = 10;
+  b.idleTimer = 10;
+
+  const script = await generateConversation(a, b, state.villagers, settings, { droppedTogether, turns });
+  if (myToken !== conversationToken) return;
+
+  for (let i = 0; i < script.length; i++) {
+    if (myToken !== conversationToken) return;
+    if (a.isPickedUp || b.isPickedUp) return;
+    const turn = script[i];
+    turn.speaker.facing = turn.listener.x >= turn.speaker.x ? 1 : -1;
+    turn.listener.facing = turn.speaker.x >= turn.listener.x ? 1 : -1;
+    await triggerSpeech(turn.speaker, turn.text, {
+      whisperPrefix: `${turn.speaker.name} → ${turn.listener.name}`,
+    });
+    if (myToken !== conversationToken) return;
+    // Brief natural conversational beat between replies
+    await new Promise((r) => setTimeout(r, 420));
+  }
+
+  if (myToken !== conversationToken) return;
+  adjustBond(a, b.name, droppedTogether ? 5 : 3);
+  adjustBond(b, a.name, droppedTogether ? 5 : 3);
+  const place = nearestLandmark(a).name;
+  addMemory(a, `Had a nice chat with ${b.name} near ${place}.`, b.name);
+  addMemory(b, `Had a nice chat with ${a.name} near ${place}.`, a.name);
+  persistNow();
+}
+
 function updateAutonomousDirector(dt) {
   // Pause background chatter while user is actively chatting with a villager!
   if (state.selectedId || getActiveSpeakerId()) return;
 
   state.banterCooldown -= dt;
   if (state.banterCooldown > 0) return;
-  state.banterCooldown = 8.5 + Math.random() * 5.5;
+  state.banterCooldown = 11 + Math.random() * 6;
 
-  const candidates = state.villagers.filter((v) => v.id !== state.controlledId);
+  const candidates = state.villagers.filter((v) => v.id !== state.controlledId && !v.isPickedUp);
   if (candidates.length < 2) return;
 
   let pair = null;
@@ -359,20 +399,7 @@ function updateAutonomousDirector(dt) {
     return;
   }
 
-  const [speaker, listener] = pair;
-  speaker.facing = listener.x >= speaker.x ? 1 : -1;
-  listener.facing = speaker.x >= listener.x ? 1 : -1;
-  speaker.targetX = speaker.x; speaker.targetY = speaker.y;
-  listener.targetX = listener.x; listener.targetY = listener.y;
-
-  (async () => {
-    const line = await generateVillageBanter(speaker, listener, state.villagers, settings);
-    adjustBond(speaker, listener.name, 2);
-    adjustBond(listener, speaker.name, 2);
-    addMemory(listener, `${speaker.name} said to me: "${line}"`, speaker.name);
-    persistNow();
-    await triggerSpeech(speaker, line, { whisperPrefix: `${speaker.name} → ${listener.name}` });
-  })();
+  runVillagerConversation(pair[0], pair[1], { droppedTogether: false, turns: 2 });
 }
 
 function clamp(v, min, max) {
@@ -459,21 +486,22 @@ window.addEventListener('pointerup', (e) => {
       playSfx('tap', { volume: 0.35 });
       persistNow();
 
-      // Tomodachi Life magic: if dropped right next to another villager, make them chat!
-      const neighbor = state.villagers.find(
-        (other) => other.id !== v.id && Math.hypot(other.x - v.x, other.y - v.y) < 105
-      );
-      if (neighbor && !getActiveSpeakerId()) {
-        v.facing = neighbor.x >= v.x ? 1 : -1;
-        neighbor.facing = v.x >= neighbor.x ? 1 : -1;
-        (async () => {
-          const line = await generateVillageBanter(v, neighbor, state.villagers, settings);
-          adjustBond(v, neighbor.name, 3);
-          adjustBond(neighbor, v.name, 3);
-          addMemory(neighbor, `${v.name} dropped right next to me and said: "${line}"`, v.name);
-          persistNow();
-          await triggerSpeech(v, line, { whisperPrefix: `${v.name} → ${neighbor.name}` });
-        })();
+      // Tomodachi Life magic: drop two villagers near each other -> instant 3-turn back-and-forth conversation!
+      let neighbor = null;
+      let bestDist = 135;
+      for (const other of state.villagers) {
+        if (other.id === v.id || other.isPickedUp) continue;
+        const d = Math.hypot(other.x - v.x, other.y - v.y);
+        if (d < bestDist) { bestDist = d; neighbor = other; }
+      }
+      if (neighbor) {
+        // Nudge slightly apart if dropped right on top of each other so both heads & ribbons are super clear
+        if (bestDist < 46) {
+          const sign = v.x >= neighbor.x ? 1 : -1;
+          v.x = clamp(neighbor.x + sign * 52, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
+          v.targetX = v.x;
+        }
+        runVillagerConversation(v, neighbor, { droppedTogether: true, turns: 3 });
       } else if (!getActiveSpeakerId()) {
         const place = nearestLandmark(v).name;
         triggerSpeech(v, `Whoa! Thanks for the lift over to ${place}!`);
