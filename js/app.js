@@ -22,6 +22,8 @@ import {
   getMimicVoice,
   saveQuickMimicVoice,
   previewVoiceProfile,
+  stopVoicePreview,
+  isPreviewPlaying,
   preloadMimicEngine,
   getBrowserVoices,
   speakAsVillager,
@@ -752,23 +754,44 @@ document.getElementById('btn-test-flap').addEventListener('click', () => {
   }, 115);
 });
 
-// Preview saved MIMIC voice
-document.getElementById('btn-preview-mimic').addEventListener('click', async () => {
+// Preview / Stop saved MIMIC voice
+const btnPreviewMimic = document.getElementById('btn-preview-mimic');
+btnPreviewMimic.addEventListener('click', async () => {
   unlockAudio();
+  if (isPreviewPlaying()) {
+    stopVoicePreview();
+    return;
+  }
   const id = document.getElementById('sel-mimic-voice').value;
   if (!id) return;
   const profile = await getMimicVoice(id);
-  if (profile) previewVoiceProfile(profile);
+  if (profile) {
+    btnPreviewMimic.textContent = '■';
+    btnPreviewMimic.title = 'Stop preview';
+    previewVoiceProfile(profile, () => {
+      btnPreviewMimic.textContent = '▶';
+      btnPreviewMimic.title = 'Hear saved voice clip';
+    });
+  }
 });
 
+document.getElementById('sel-mimic-voice').addEventListener('change', () => stopVoicePreview());
+
 document.getElementById('btn-refresh-mimic').addEventListener('click', async () => {
+  stopVoicePreview();
   playSfx('click', { volume: 0.22 });
   await populateVoiceSelectors();
 });
 
-// Preview selected Natural TTS voice
-document.getElementById('btn-preview-tts').addEventListener('click', () => {
+// Preview / Stop selected Natural TTS voice
+const btnPreviewTts = document.getElementById('btn-preview-tts');
+btnPreviewTts.addEventListener('click', () => {
   unlockAudio();
+  if (btnPreviewTts.textContent === '■') {
+    stopAllSpeech();
+    btnPreviewTts.textContent = '▶';
+    return;
+  }
   const dummy = {
     id: 'preview',
     voice: {
@@ -780,7 +803,11 @@ document.getElementById('btn-preview-tts').addEventListener('click', () => {
     isSpeaking: false,
     mouthTarget: 0,
   };
-  speakAsVillager(dummy, 'Hello from AI Village! Nice to meet you.', { useMimicEngine: false });
+  btnPreviewTts.textContent = '■';
+  speakAsVillager(dummy, 'Hello from AI Village! Nice to meet you.', {
+    useMimicEngine: false,
+    onEnd: () => { btnPreviewTts.textContent = '▶'; },
+  });
 });
 
 // Quick built-in mic recorder + Upload Audio File
@@ -872,6 +899,8 @@ document.getElementById('btn-add-villager').addEventListener('click', async () =
 });
 
 document.getElementById('btn-close-import').addEventListener('click', () => {
+  stopVoicePreview();
+  stopAllSpeech();
   playSfx('click', { volume: 0.25 });
   modalImport.hidden = true;
   cancelAnimationFrame(previewRaf);
@@ -879,6 +908,8 @@ document.getElementById('btn-close-import').addEventListener('click', () => {
 
 document.getElementById('btn-create-villager').addEventListener('click', async () => {
   unlockAudio();
+  stopVoicePreview();
+  stopAllSpeech();
   importErrEl.hidden = true;
   const createBtn = document.getElementById('btn-create-villager');
   createBtn.disabled = true;

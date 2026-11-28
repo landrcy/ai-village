@@ -78,13 +78,41 @@ export async function saveQuickMimicVoice(name, audioBlobOrFile) {
   return profile;
 }
 
-export function previewVoiceProfile(profile) {
+let previewAudio = null;
+let previewUrl = null;
+let previewOnStop = null;
+
+export function isPreviewPlaying() {
+  return !!(previewAudio && !previewAudio.paused && !previewAudio.ended);
+}
+
+export function stopVoicePreview() {
+  if (previewAudio) {
+    try { previewAudio.pause(); } catch (_) {}
+    previewAudio = null;
+  }
+  if (previewUrl) {
+    URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+  }
+  if (previewOnStop) {
+    const cb = previewOnStop;
+    previewOnStop = null;
+    cb();
+  }
+}
+
+export function previewVoiceProfile(profile, onStop) {
+  stopVoicePreview();
   if (!profile?.pcm) return;
   const wav = encodeWAV(profile.pcm, 24000);
-  const url = URL.createObjectURL(wav);
-  const a = new Audio(url);
-  a.onended = () => URL.revokeObjectURL(url);
-  a.play().catch(() => {});
+  previewUrl = URL.createObjectURL(wav);
+  previewOnStop = onStop || null;
+  const a = new Audio(previewUrl);
+  previewAudio = a;
+  a.onended = () => stopVoicePreview();
+  a.onerror = () => stopVoicePreview();
+  a.play().catch(() => stopVoicePreview());
 }
 
 /* ==========================================================================
