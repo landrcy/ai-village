@@ -9,6 +9,20 @@
 
 import { playLetterDrop } from './sfx.js';
 
+const SPEECH_FONT = '700 14px "Plus Jakarta Sans", sans-serif';
+let _measureCtx = null;
+function measureCharWidth(ch) {
+  if (!_measureCtx && typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    _measureCtx = c.getContext('2d');
+  }
+  if (_measureCtx) {
+    _measureCtx.font = SPEECH_FONT;
+    return _measureCtx.measureText(ch).width + (ch === ' ' ? 0.5 : 0.7);
+  }
+  return ch === ' ' ? 5 : 9;
+}
+
 export class FallingTextSystem {
   constructor() {
     this.phrases = [];
@@ -29,15 +43,14 @@ export class FallingTextSystem {
 
     const lines = wrapLines(clean, 30);
     const chars = [];
-    const lineHeight = 19;
+    const lineHeight = 22;
     let maxLineW = 64;
 
     lines.forEach((line, row) => {
       const widths = [];
       let totalW = 0;
       for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
-        const w = ch === ' ' ? 4.8 : (/[ilI1.,'!:;]/.test(ch) ? 4.4 : (/[mwMW]/.test(ch) ? 10.6 : 7.8));
+        const w = measureCharWidth(line[i]);
         widths.push(w);
         totalW += w;
       }
