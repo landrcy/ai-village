@@ -135,14 +135,7 @@ function setEngineStatus(msg, busy = false) {
 }
 
 async function detectCachedTier() {
-  try {
-    const cache = await caches.open('mimic-pocket-tts-v2');
-    const keys = await cache.keys();
-    const urls = keys.map((k) => k.url);
-    // If user already downloaded Studio HD in MIMIC, reuse it with ZERO re-download!
-    if (urls.some((u) => u.includes('english_2026-04/flow_lm_main_int8.onnx'))) return 'hd';
-    if (urls.some((u) => u.includes('english_18m_refl_2026-10/flow_lm_main_int8.onnx'))) return 'fast';
-  } catch (_) {}
+  // Always prefer Fast (18M) inside AI Village for snappy 1-2s real-time speech!
   return 'fast';
 }
 
@@ -152,10 +145,10 @@ function ensureMimicWorker() {
   worker.addEventListener('message', (e) => {
     const { type, data } = e.data || {};
     if (type === 'load:progress') {
-      setEngineStatus(`Loading MIMIC voice engine (${data.overallPercent}%)…`, true);
+      setEngineStatus(`Warming up voice engine (${data.overallPercent}%)…`, true);
     } else if (type === 'load:complete') {
       workerReady = true;
-      setEngineStatus(`MIMIC voice ready (${data.label})`, false);
+      setEngineStatus('', false);
     } else if (type === 'encode:complete') {
       encodedIds.add(data.id);
       const p = pendingChunks.get('enc:' + data.id);
@@ -177,6 +170,28 @@ function ensureMimicWorker() {
 
 export async function preloadMimicEngine() {
   return ensureMimicReady();
+}
+
+/**
+ * Pre-warms the Fast 18M voice worker and pre-encodes every MIMIC villager's
+ * voice signature in the background on boot so speech starts almost instantly!
+ */
+export async function prewarmMimicVoices(villagers) {
+  const mimicVillagers = (villagers || []).filter((v) => v.voice?.mode === 'mimic' && v.voice.mimicId);
+  if (mimicVillagers.length === 0) return;
+  const ok = await ensureMimicReady();
+  if (!ok) return;
+  const w = ensureMimicWorker();
+  for (const v of mimicVillagers) {
+    if (encodedIds.has(v.voice.mimicId)) continue;
+    const profile = await getMimicVoice(v.voice.mimicId);
+    if (!profile?.pcm) continue;
+    const pcmCopy = new Float32Array(profile.pcm);
+    await new Promise((resolve, reject) => {
+      pendingChunks.set('enc:' + profile.id, { resolve, reject });
+      w.postMessage({ type: 'encode_speaker', data: { id: profile.id, audioBuffer: pcmCopy.buffer } }, [pcmCopy.buffer]);
+    }).catch(() => {});
+  }
 }
 
 async function ensureMimicReady() {

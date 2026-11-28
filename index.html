@@ -51,6 +51,11 @@
       Walking as <strong id="walk-name">You</strong> · Use <kbd>WASD</kbd> or click anywhere to walk · Click a villager to talk
     </div>
 
+    <!-- Step Outside button when inside a house -->
+    <button type="button" class="pill-btn house-exit-btn" id="btn-exit-house" hidden>
+      ← Step Outside to Village
+    </button>
+
     <!-- Bottom-left minimalist villager inspector & chat sheet -->
     <aside class="chat-panel" id="chat-panel" hidden aria-label="Villager Conversation">
       <div class="chat-header">
@@ -66,6 +71,7 @@
         </div>
         <div class="chat-header-actions">
           <button class="ghost-btn" id="btn-walk-as" title="Control this villager">Walk as</button>
+          <button class="ghost-btn" id="btn-delete-villager" title="Remove this villager" hidden>Remove</button>
           <button class="ghost-btn" id="btn-close-chat" aria-label="Close">✕</button>
         </div>
       </div>
@@ -280,6 +286,6 @@
     </div>
   </div>
 
-  <script type="module" src="js/app.js?v=6"></script>
+  <script type="module" src="js/app.js?v=7"></script>
 </body>
 </html>

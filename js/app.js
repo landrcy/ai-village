@@ -1,13 +1,15 @@
 /* ==========================================================================
-   app.js — AI Village v2 Controller
-   Expanded 12-villager world, interactive minimap, focused zero-confusion
-   talking system, smart natural voices, and reliable MIMIC voice importing!
+   app.js — AI Village v3 (Cozy 5-Villager Cast, Big Fountain, Sitting,
+   Enterable Houses, Fast Pre-Warmed MIMIC Voices & Tomodachi Drag-and-Drop!)
    ========================================================================== */
 
 import {
+  HOUSES,
+  SEATS,
   LANDMARKS,
   ACCENT_COLORS,
   ACCESSORIES,
+  FOUNDING_IDS,
   createFoundingVillagers,
   addMemory,
   adjustBond,
@@ -15,7 +17,7 @@ import {
   generateDirectReply,
   generateConversation,
 } from './ai-brain.js';
-import { renderVillage, renderMinimap, drawStickman, WORLD_BOUNDS } from './village-renderer.js';
+import { renderVillage, renderMinimap, drawStickman, WORLD_BOUNDS, INTERIOR_SEATS } from './village-renderer.js';
 import { FallingTextSystem } from './falling-text.js';
 import {
   listMimicVoices,
@@ -25,6 +27,7 @@ import {
   stopVoicePreview,
   isPreviewPlaying,
   preloadMimicEngine,
+  prewarmMimicVoices,
   getBrowserVoices,
   speakAsVillager,
   stopAllSpeech,
@@ -55,21 +58,24 @@ const settings = Object.assign(
 const state = {
   villagers: [],
   fallingText: new FallingTextSystem(),
+  puffs: [],
   selectedId: null,
   hoveredId: null,
+  hoveredHouseId: null,
+  activeHouseId: null,
   controlledId: null,
   lastSpeakerId: null,
-  banterCooldown: 4.5,
+  banterCooldown: 5.5,
   keys: new Set(),
   stepSoundTimer: 0,
 };
 
 const camera = {
   x: 0,
-  y: 10,
+  y: 8,
   targetX: null,
   targetY: null,
-  zoom: 0.96,
+  zoom: 1.05,
   dragging: false,
   dragStartX: 0,
   dragStartY: 0,
@@ -79,11 +85,11 @@ const camera = {
 };
 
 /* ==========================================================================
-   Persistence & Shared Sync Helpers
+   Persistence, Auto-Trim to 5 Founders + Auto-Dedupe Imported Villagers
    ========================================================================== */
 function serializeVillage() {
   return {
-    version: 2,
+    version: 3,
     updatedAt: Date.now(),
     villagers: state.villagers.map((v) => ({
       id: v.id,
@@ -93,7 +99,7 @@ function serializeVillage() {
       color: v.color,
       accessory: v.accessory,
       voice: v.voice,
-      home: v.home || 'square',
+      home: v.home || 'fountain',
       mood: v.mood || 'Content',
       x: Math.round(v.x),
       y: Math.round(v.y),
@@ -108,33 +114,53 @@ function serializeVillage() {
 function hydrateVillage(snapshot) {
   if (!snapshot || !Array.isArray(snapshot.villagers) || snapshot.villagers.length === 0) return false;
   const existingMap = new Map(state.villagers.map((v) => [v.id, v]));
-  state.villagers = snapshot.villagers.map((raw) => {
+
+  // Keep only the 5 cozy founding NPCs + imported villagers (deduping duplicate imported names, keeping newest!)
+  const importedByName = new Map();
+  const kept = [];
+  for (const raw of snapshot.villagers) {
+    if (raw.isImported) {
+      const key = (raw.name || '').trim().toLowerCase();
+      importedByName.set(key, raw); // latest wins!
+    } else if (FOUNDING_IDS.has(raw.id)) {
+      kept.push(raw);
+    }
+  }
+  for (const imp of importedByName.values()) kept.push(imp);
+
+  // Ensure all 5 founders exist
+  const founders = createFoundingVillagers();
+  const keptIds = new Set(kept.map((v) => v.id));
+  for (const f of founders) {
+    if (!keptIds.has(f.id)) kept.push(f);
+  }
+
+  state.villagers = kept.map((raw) => {
     const prev = existingMap.get(raw.id);
+    const sx = clamp(prev ? prev.x : (raw.x ?? 0), WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
+    const sy = clamp(prev ? prev.y : (raw.y ?? 45), WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY);
     return {
       ...raw,
-      x: prev ? prev.x : (raw.x ?? 0),
-      y: prev ? prev.y : (raw.y ?? 20),
-      targetX: prev ? prev.targetX : (raw.x ?? 0),
-      targetY: prev ? prev.targetY : (raw.y ?? 20),
+      x: sx,
+      y: sy,
+      targetX: prev ? prev.targetX : sx,
+      targetY: prev ? prev.targetY : sy,
       facing: prev ? prev.facing : 1,
       walkPhase: prev ? prev.walkPhase : Math.random() * 6.28,
       blinkTimer: prev ? prev.blinkTimer : (1 + Math.random() * 4),
       mouthAngle: prev ? prev.mouthAngle : 0,
       mouthTarget: prev ? prev.mouthTarget : 0,
       isSpeaking: prev ? prev.isSpeaking : false,
-      idleTimer: prev ? prev.idleTimer : (1 + Math.random() * 3),
+      isSitting: prev ? prev.isSitting : false,
+      seatId: prev ? prev.seatId : null,
+      insideHouseId: prev ? prev.insideHouseId : null,
+      inConversation: prev ? prev.inConversation : false,
+      idleTimer: prev ? prev.idleTimer : (2 + Math.random() * 4),
       memories: raw.memories || [],
       bonds: raw.bonds || {},
       chatHistory: raw.chatHistory || [],
     };
   });
-
-  // Upgrade v1 local saves by adding the 4 new founding villagers without losing imported ones!
-  const founders = createFoundingVillagers();
-  const haveIds = new Set(state.villagers.map((v) => v.id));
-  for (const f of founders) {
-    if (!haveIds.has(f.id)) state.villagers.push(f);
-  }
 
   updateMeta();
   if (state.selectedId) renderChatPanel();
@@ -161,12 +187,88 @@ function setWhisper(text, speakerId = null) {
 }
 
 function panTo(wx, wy) {
-  camera.targetX = clamp(wx, -780, 780);
-  camera.targetY = clamp(wy, -340, 340);
+  camera.targetX = clamp(wx, -360, 360);
+  camera.targetY = clamp(wy, -180, 180);
+}
+
+function spawnPuff(x, y, count = 2) {
+  for (let i = 0; i < count; i++) {
+    state.puffs.push({
+      x: x + (Math.random() - 0.5) * 10,
+      y: y + (Math.random() - 0.5) * 4,
+      vx: (Math.random() - 0.5) * 16,
+      vy: -6 - Math.random() * 10,
+      r: 2.5 + Math.random() * 2.5,
+      alpha: 0.9,
+    });
+  }
 }
 
 /* ==========================================================================
-   Focused Speech Trigger (Crisp Speech Ribbon -> Falling Letters + TTS)
+   Enter / Exit Cozy House Interiors
+   ========================================================================== */
+function enterHouse(houseId) {
+  const house = HOUSES.find((h) => h.id === houseId);
+  if (!house) return;
+  state.activeHouseId = houseId;
+  state.fallingText.phrases = [];
+  state.fallingText.letters = [];
+  document.getElementById('btn-exit-house').hidden = false;
+  document.querySelector('.minimap-card').hidden = true;
+  playSfx('select', { volume: 0.32 });
+
+  // Place any villagers inside neatly onto indoor chairs/rug
+  const insiders = state.villagers.filter((v) => v.insideHouseId === houseId);
+  insiders.forEach((v, idx) => {
+    const seat = INTERIOR_SEATS[idx % INTERIOR_SEATS.length];
+    v.x = seat.x;
+    v.y = seat.y;
+    v.targetX = seat.x;
+    v.targetY = seat.y;
+    v.facing = seat.facing;
+    v.isSitting = seat.id !== 'in_rug';
+  });
+}
+
+function exitHouse() {
+  if (!state.activeHouseId) return;
+  state.activeHouseId = null;
+  state.fallingText.phrases = [];
+  state.fallingText.letters = [];
+  document.getElementById('btn-exit-house').hidden = true;
+  document.querySelector('.minimap-card').hidden = false;
+  playSfx('click', { volume: 0.28 });
+}
+
+document.getElementById('btn-exit-house').addEventListener('click', exitHouse);
+
+function sendVillagerIntoHouse(v, house) {
+  v.insideHouseId = house.id;
+  v.isSitting = true;
+  const insiders = state.villagers.filter((x) => x.insideHouseId === house.id && x.id !== v.id);
+  const seat = INTERIOR_SEATS[insiders.length % INTERIOR_SEATS.length];
+  v.x = seat.x;
+  v.y = seat.y;
+  v.targetX = seat.x;
+  v.targetY = seat.y;
+  v.facing = seat.facing;
+  v.idleTimer = 18 + Math.random() * 12;
+  playSfx('select', { volume: 0.3 });
+}
+
+function bringVillagerOutside(v, house) {
+  v.insideHouseId = null;
+  v.isSitting = false;
+  v.seatId = null;
+  v.x = house.x + (Math.random() - 0.5) * 30;
+  v.y = house.y + house.h * 0.5 + 22;
+  v.targetX = v.x;
+  v.targetY = v.y + 18;
+  v.idleTimer = 4 + Math.random() * 4;
+}
+
+/* ==========================================================================
+   Synced Speech Trigger (Words & Flapping Start the Exact Moment Audio Plays)
    ========================================================================== */
 async function triggerSpeech(villager, text, { whisperPrefix = '' } = {}) {
   const clean = (text || '').trim();
@@ -207,6 +309,13 @@ window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
 
 function screenToWorld(sx, sy) {
+  if (state.activeHouseId) {
+    const s = Math.min(window.innerWidth / 640, window.innerHeight / 460, 1.32);
+    return {
+      x: (sx - window.innerWidth / 2) / s,
+      y: (sy - (window.innerHeight / 2 + 12)) / s,
+    };
+  }
   return {
     x: (sx - window.innerWidth / 2) / camera.zoom + camera.x,
     y: (sy - window.innerHeight / 2) / camera.zoom + camera.y,
@@ -217,8 +326,33 @@ function findVillagerAt(wx, wy) {
   let best = null;
   let bestD = 34;
   for (const v of state.villagers) {
-    const d = Math.hypot(wx - v.x, wy - (v.y - 26));
+    if (state.activeHouseId ? v.insideHouseId !== state.activeHouseId : v.insideHouseId) continue;
+    const d = Math.hypot(wx - v.x, wy - (v.y - 24));
     if (d < bestD) { bestD = d; best = v; }
+  }
+  return best;
+}
+
+function findHouseAt(wx, wy) {
+  if (state.activeHouseId) return null;
+  for (const h of HOUSES) {
+    if (Math.abs(wx - h.x) <= h.w * 0.56 && wy >= h.y - h.h * 0.65 && wy <= h.y + h.h * 0.55) {
+      return h;
+    }
+  }
+  return null;
+}
+
+function findNearestSeat(wx, wy, maxDist = 42, excludeVillagerId = null) {
+  const taken = new Set(
+    state.villagers.filter((v) => v.id !== excludeVillagerId && v.seatId && !v.insideHouseId).map((v) => v.seatId)
+  );
+  let best = null;
+  let bestD = maxDist;
+  for (const s of SEATS) {
+    if (taken.has(s.id)) continue;
+    const d = Math.hypot(wx - s.x, wy - s.y);
+    if (d < bestD) { bestD = d; best = s; }
   }
   return best;
 }
@@ -234,12 +368,13 @@ function loop(now) {
   const time = now / 1000;
 
   updateVillagers(dt);
+  updatePuffs(dt);
   state.fallingText.update(dt);
   updateAutonomousDirector(dt);
 
-  if (!camera.dragging) {
+  if (!state.activeHouseId && !camera.dragging) {
     if (state.controlledId) {
-      const me = state.villagers.find((v) => v.id === state.controlledId);
+      const me = state.villagers.find((v) => v.id === state.controlledId && !v.insideHouseId);
       if (me) {
         camera.x += (me.x - camera.x) * Math.min(1, dt * 4.5);
         camera.y += (me.y - 10 - camera.y) * Math.min(1, dt * 4.5);
@@ -255,17 +390,39 @@ function loop(now) {
   }
 
   renderVillage(ctx, window.innerWidth, window.innerHeight, camera, state, time);
-  renderMinimap(miniCtx, miniCanvas.width, miniCanvas.height, state, camera);
+  if (!state.activeHouseId) {
+    renderMinimap(miniCtx, miniCanvas.width, miniCanvas.height, state, camera);
+  }
   requestAnimationFrame(loop);
 }
 
-function avoidPond(x, y) {
-  // Keep villagers on the shore of Mirror Pond (355, 175)
-  const dx = (x - 355) / 104;
-  const dy = (y - 175) / 52;
-  const d = Math.hypot(dx, dy);
-  if (d < 1.0 && d > 0.001) {
-    return { x: 355 + (dx / d) * 106, y: 175 + (dy / d) * 54 };
+function updatePuffs(dt) {
+  for (let i = state.puffs.length - 1; i >= 0; i--) {
+    const p = state.puffs[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.r += dt * 4.5;
+    p.alpha -= dt * 2.1;
+    if (p.alpha <= 0.02) state.puffs.splice(i, 1);
+  }
+}
+
+function avoidObstacles(x, y) {
+  // Keep villagers out of the big central fountain pool (0, 10)
+  const fx = x / 62;
+  const fy = (y - 10) / 33;
+  const fd = Math.hypot(fx, fy);
+  if (fd < 1.0 && fd > 0.001) {
+    x = (fx / fd) * 65;
+    y = 10 + (fy / fd) * 35;
+  }
+  // Keep villagers out of Mirror Pond (210, 175)
+  const px = (x - 210) / 64;
+  const py = (y - 175) / 34;
+  const pd = Math.hypot(px, py);
+  if (pd < 1.0 && pd > 0.001) {
+    x = 210 + (px / pd) * 66;
+    y = 175 + (py / pd) * 36;
   }
   return { x, y };
 }
@@ -278,6 +435,22 @@ function updateVillagers(dt) {
     const target = v.isSpeaking ? v.mouthTarget : 0;
     v.mouthAngle += (target - v.mouthAngle) * Math.min(1, dt * 20);
 
+    // NEVER wander away while picked up, selected, or in an active conversation!
+    if (v.isPickedUp || v.inConversation) continue;
+
+    // Villager hanging out inside a house occasionally steps back outside
+    if (v.insideHouseId) {
+      if (v.id !== state.selectedId && v.id !== state.controlledId) {
+        v.idleTimer -= dt;
+        if (v.idleTimer <= 0 && state.activeHouseId !== v.insideHouseId) {
+          const h = HOUSES.find((x) => x.id === v.insideHouseId);
+          if (h) bringVillagerOutside(v, h);
+        }
+      }
+      continue;
+    }
+
+    // Player-controlled WASD movement
     if (v.id === state.controlledId) {
       let mx = 0, my = 0;
       if (state.keys.has('KeyW') || state.keys.has('ArrowUp')) my -= 1;
@@ -285,19 +458,23 @@ function updateVillagers(dt) {
       if (state.keys.has('KeyA') || state.keys.has('ArrowLeft')) mx -= 1;
       if (state.keys.has('KeyD') || state.keys.has('ArrowRight')) mx += 1;
       if (mx !== 0 || my !== 0) {
+        v.isSitting = false;
+        v.seatId = null;
         const len = Math.hypot(mx, my);
         const speed = 155;
-        const nx = clamp(v.x + (mx / len) * speed * dt, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
-        const ny = clamp(v.y + (my / len) * speed * dt, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY);
-        const safe = avoidPond(nx, ny);
+        const safe = avoidObstacles(
+          clamp(v.x + (mx / len) * speed * dt, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+          clamp(v.y + (my / len) * speed * dt, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
+        );
         v.x = safe.x; v.y = safe.y;
         v.targetX = v.x; v.targetY = v.y;
         if (Math.abs(mx) > 0.1) v.facing = mx > 0 ? 1 : -1;
         v.walkPhase += dt * 11;
         state.stepSoundTimer -= dt;
         if (state.stepSoundTimer <= 0) {
-          state.stepSoundTimer = 0.34;
-          playSfx('step', { volume: 0.16, pitchVariance: 0.15 });
+          state.stepSoundTimer = 0.32;
+          spawnPuff(v.x, v.y, 1);
+          playSfx('step', { volume: 0.15, pitchVariance: 0.15 });
         }
         continue;
       }
@@ -308,98 +485,145 @@ function updateVillagers(dt) {
     const dist = Math.hypot(dx, dy);
 
     if (dist > 3) {
-      const speed = v.id === state.controlledId ? 150 : 52;
-      const nx = v.x + (dx / dist) * Math.min(dist, speed * dt);
-      const ny = v.y + (dy / dist) * Math.min(dist, speed * dt);
-      const safe = avoidPond(nx, ny);
+      v.isSitting = false;
+      const baseSpeed = v.id === state.controlledId ? 148 : 56;
+      // Smooth ease-out slowdown as they arrive at their destination!
+      const speed = dist < 24 ? Math.max(22, baseSpeed * (dist / 24)) : baseSpeed;
+      const safe = avoidObstacles(
+        v.x + (dx / dist) * Math.min(dist, speed * dt),
+        v.y + (dy / dist) * Math.min(dist, speed * dt)
+      );
       v.x = safe.x; v.y = safe.y;
       if (Math.abs(dx) > 1.5) v.facing = dx > 0 ? 1 : -1;
-      v.walkPhase += dt * (v.id === state.controlledId ? 10 : 7.2);
-    } else if (v.id !== state.controlledId && v.id !== state.selectedId) {
-      v.idleTimer -= dt;
-      if (v.idleTimer <= 0) {
-        v.idleTimer = 3.5 + Math.random() * 6.5;
-        const lm = LANDMARKS[Math.floor(Math.random() * LANDMARKS.length)];
-        const safe = avoidPond(
-          clamp(lm.x + (Math.random() - 0.5) * 120, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
-          clamp(lm.y + (Math.random() - 0.5) * 80, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
-        );
-        v.targetX = safe.x;
-        v.targetY = safe.y;
+      const prevPhase = v.walkPhase;
+      v.walkPhase += dt * (v.id === state.controlledId ? 10 : 7.8);
+      if (Math.floor(prevPhase / Math.PI) !== Math.floor(v.walkPhase / Math.PI) && Math.random() < 0.45) {
+        spawnPuff(v.x, v.y, 1);
+      }
+    } else {
+      // Arrived at a seat? Sit right down!
+      if (v.seatId && !v.isSitting) {
+        const seat = SEATS.find((s) => s.id === v.seatId);
+        if (seat) {
+          v.x = seat.x;
+          v.y = seat.y;
+          v.facing = seat.facing;
+          v.isSitting = true;
+        }
+      }
+
+      if (v.id !== state.controlledId && v.id !== state.selectedId) {
+        v.idleTimer -= dt;
+        if (v.idleTimer <= 0) {
+          v.isSitting = false;
+          v.seatId = null;
+          const roll = Math.random();
+          if (roll < 0.45) {
+            // Walk over to an open seat (fountain rim, campfire log, café, pond bench)!
+            const freeSeats = SEATS.filter((s) => !state.villagers.some((o) => o.seatId === s.id));
+            if (freeSeats.length) {
+              const pickSeat = freeSeats[Math.floor(Math.random() * freeSeats.length)];
+              v.seatId = pickSeat.id;
+              v.targetX = pickSeat.x;
+              v.targetY = pickSeat.y;
+              v.idleTimer = 8 + Math.random() * 8;
+              continue;
+            }
+          } else if (roll < 0.56) {
+            // Occasionally pop inside a house to hang out!
+            const h = HOUSES[Math.floor(Math.random() * HOUSES.length)];
+            if (state.villagers.filter((x) => x.insideHouseId === h.id).length < 2) {
+              sendVillagerIntoHouse(v, h);
+              continue;
+            }
+          }
+          v.idleTimer = 4.5 + Math.random() * 6;
+          const lm = LANDMARKS[Math.floor(Math.random() * LANDMARKS.length)];
+          const safe = avoidObstacles(
+            clamp(lm.x + (Math.random() - 0.5) * 90, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+            clamp(lm.y + (Math.random() - 0.5) * 60, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
+          );
+          v.targetX = safe.x;
+          v.targetY = safe.y;
+        }
       }
     }
   }
 }
 
+/* ==========================================================================
+   Locked Multi-Turn Conversations (Villagers NEVER Walk Away Mid-Chat!)
+   ========================================================================== */
 let conversationToken = 0;
 
 async function runVillagerConversation(a, b, { droppedTogether = false, turns = 3 } = {}) {
   const myToken = ++conversationToken;
   stopAllSpeech();
 
-  // Gently position them facing each other at a comfortable chat spacing
+  // Clear any prior conversation locks
+  for (const v of state.villagers) v.inConversation = false;
+
+  a.inConversation = true;
+  b.inConversation = true;
   a.facing = b.x >= a.x ? 1 : -1;
   b.facing = a.x >= b.x ? 1 : -1;
   a.targetX = a.x; a.targetY = a.y;
   b.targetX = b.x; b.targetY = b.y;
-  a.idleTimer = 10;
-  b.idleTimer = 10;
 
-  const script = await generateConversation(a, b, state.villagers, settings, { droppedTogether, turns });
-  if (myToken !== conversationToken) return;
+  try {
+    const script = await generateConversation(a, b, state.villagers, settings, { droppedTogether, turns });
+    if (myToken !== conversationToken) return;
 
-  for (let i = 0; i < script.length; i++) {
+    for (let i = 0; i < script.length; i++) {
+      if (myToken !== conversationToken || a.isPickedUp || b.isPickedUp) return;
+      const turn = script[i];
+      turn.speaker.facing = turn.listener.x >= turn.speaker.x ? 1 : -1;
+      turn.listener.facing = turn.speaker.x >= turn.listener.x ? 1 : -1;
+      await triggerSpeech(turn.speaker, turn.text, {
+        whisperPrefix: `${turn.speaker.name} → ${turn.listener.name}`,
+      });
+      if (myToken !== conversationToken) return;
+      await new Promise((r) => setTimeout(r, 380));
+    }
+
     if (myToken !== conversationToken) return;
-    if (a.isPickedUp || b.isPickedUp) return;
-    const turn = script[i];
-    turn.speaker.facing = turn.listener.x >= turn.speaker.x ? 1 : -1;
-    turn.listener.facing = turn.speaker.x >= turn.listener.x ? 1 : -1;
-    await triggerSpeech(turn.speaker, turn.text, {
-      whisperPrefix: `${turn.speaker.name} → ${turn.listener.name}`,
-    });
-    if (myToken !== conversationToken) return;
-    // Brief natural conversational beat between replies
-    await new Promise((r) => setTimeout(r, 420));
+    adjustBond(a, b.name, droppedTogether ? 5 : 3);
+    adjustBond(b, a.name, droppedTogether ? 5 : 3);
+    const place = nearestLandmark(a).name;
+    addMemory(a, `Had a nice chat with ${b.name} near ${place}.`, b.name);
+    addMemory(b, `Had a nice chat with ${a.name} near ${place}.`, a.name);
+    persistNow();
+  } finally {
+    a.inConversation = false;
+    b.inConversation = false;
+    a.idleTimer = 4 + Math.random() * 4;
+    b.idleTimer = 4 + Math.random() * 4;
   }
-
-  if (myToken !== conversationToken) return;
-  adjustBond(a, b.name, droppedTogether ? 5 : 3);
-  adjustBond(b, a.name, droppedTogether ? 5 : 3);
-  const place = nearestLandmark(a).name;
-  addMemory(a, `Had a nice chat with ${b.name} near ${place}.`, b.name);
-  addMemory(b, `Had a nice chat with ${a.name} near ${place}.`, a.name);
-  persistNow();
 }
 
 function updateAutonomousDirector(dt) {
-  // Pause background chatter while user is actively chatting with a villager!
   if (state.selectedId || getActiveSpeakerId()) return;
+  if (state.villagers.some((v) => v.inConversation)) return;
 
   state.banterCooldown -= dt;
   if (state.banterCooldown > 0) return;
-  state.banterCooldown = 11 + Math.random() * 6;
+  state.banterCooldown = 10 + Math.random() * 6;
 
-  const candidates = state.villagers.filter((v) => v.id !== state.controlledId && !v.isPickedUp);
+  const candidates = state.villagers.filter((v) =>
+    v.id !== state.controlledId &&
+    !v.isPickedUp &&
+    (state.activeHouseId ? v.insideHouseId === state.activeHouseId : !v.insideHouseId)
+  );
   if (candidates.length < 2) return;
 
-  let pair = null;
-  for (let tries = 0; tries < 14; tries++) {
+  for (let tries = 0; tries < 10; tries++) {
     const a = candidates[Math.floor(Math.random() * candidates.length)];
-    const b = candidates.find((x) => x.id !== a.id && Math.hypot(x.x - a.x, x.y - a.y) < 185);
-    if (b) { pair = [a, b]; break; }
-  }
-
-  if (!pair) {
-    const a = candidates[Math.floor(Math.random() * candidates.length)];
-    const b = candidates.find((x) => x.id !== a.id);
-    if (a && b) {
-      a.targetX = -32; a.targetY = 38;
-      b.targetX = 32; b.targetY = 38;
+    const b = candidates.find((x) => x.id !== a.id && Math.hypot(x.x - a.x, x.y - a.y) < 155);
+    if (b) {
+      runVillagerConversation(a, b, { droppedTogether: false, turns: 2 });
+      return;
     }
-    return;
   }
-
-  runVillagerConversation(pair[0], pair[1], { droppedTogether: false, turns: 2 });
 }
 
 function clamp(v, min, max) {
@@ -407,7 +631,7 @@ function clamp(v, min, max) {
 }
 
 /* ==========================================================================
-   Canvas, Minimap & Whisper Pointer Controls
+   Canvas Pointer Controls (Pick-Up/Drop Villagers, Sit, Enter Houses!)
    ========================================================================== */
 let draggedVillager = null;
 let dragGrabDist = 0;
@@ -423,6 +647,8 @@ canvas.addEventListener('pointerdown', (e) => {
     camera.dragStartY = e.clientY;
     return;
   }
+
+  if (state.activeHouseId) return;
 
   camera.dragging = true;
   camera.targetX = null;
@@ -442,21 +668,30 @@ window.addEventListener('pointermove', (e) => {
     if (dragGrabDist > 7) {
       if (!draggedVillager.isPickedUp) {
         draggedVillager.isPickedUp = true;
+        draggedVillager.isSitting = false;
+        draggedVillager.seatId = null;
+        draggedVillager.inConversation = false;
         playPop();
         canvas.style.cursor = 'grabbing';
       }
       const w = screenToWorld(e.clientX, e.clientY);
-      const safe = avoidPond(
-        clamp(w.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
-        clamp(w.y + 18, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
-      );
-      if (Math.abs(safe.x - draggedVillager.x) > 1.5) {
-        draggedVillager.facing = safe.x >= draggedVillager.x ? 1 : -1;
+      if (state.activeHouseId) {
+        draggedVillager.x = clamp(w.x, -210, 210);
+        draggedVillager.y = clamp(w.y + 18, 0, 145);
+      } else {
+        const safe = avoidObstacles(
+          clamp(w.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+          clamp(w.y + 18, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
+        );
+        if (Math.abs(safe.x - draggedVillager.x) > 1.5) {
+          draggedVillager.facing = safe.x >= draggedVillager.x ? 1 : -1;
+        }
+        draggedVillager.x = safe.x;
+        draggedVillager.y = safe.y;
+        state.hoveredHouseId = findHouseAt(w.x, w.y)?.id || null;
       }
-      draggedVillager.x = safe.x;
-      draggedVillager.y = safe.y;
-      draggedVillager.targetX = safe.x;
-      draggedVillager.targetY = safe.y;
+      draggedVillager.targetX = draggedVillager.x;
+      draggedVillager.targetY = draggedVillager.y;
     }
     return;
   }
@@ -465,13 +700,15 @@ window.addEventListener('pointermove', (e) => {
     const dx = e.clientX - camera.dragStartX;
     const dy = e.clientY - camera.dragStartY;
     camera.movedDist = Math.hypot(dx, dy);
-    camera.x = clamp(camera.camStartX - dx / camera.zoom, -780, 780);
-    camera.y = clamp(camera.camStartY - dy / camera.zoom, -360, 360);
+    camera.x = clamp(camera.camStartX - dx / camera.zoom, -360, 360);
+    camera.y = clamp(camera.camStartY - dy / camera.zoom, -190, 190);
   } else {
     const w = screenToWorld(e.clientX, e.clientY);
     const hit = findVillagerAt(w.x, w.y);
+    const house = hit ? null : findHouseAt(w.x, w.y);
     state.hoveredId = hit ? hit.id : null;
-    canvas.style.cursor = hit ? 'grab' : 'default';
+    state.hoveredHouseId = house ? house.id : null;
+    canvas.style.cursor = hit ? 'grab' : (house ? 'pointer' : 'default');
   }
 });
 
@@ -479,32 +716,76 @@ window.addEventListener('pointerup', (e) => {
   if (draggedVillager) {
     const v = draggedVillager;
     draggedVillager = null;
+    state.hoveredHouseId = null;
     canvas.style.cursor = 'default';
 
     if (v.isPickedUp) {
       v.isPickedUp = false;
+      spawnPuff(v.x, v.y, 4);
       playSfx('tap', { volume: 0.35 });
+
+      const w = screenToWorld(e.clientX, e.clientY);
+
+      // 1. Dropped onto a house? Send them inside & open the room!
+      if (!state.activeHouseId) {
+        const dropHouse = findHouseAt(w.x, w.y);
+        if (dropHouse) {
+          sendVillagerIntoHouse(v, dropHouse);
+          persistNow();
+          enterHouse(dropHouse.id);
+          triggerSpeech(v, `Cozy in here! Welcome to ${dropHouse.name}.`);
+          return;
+        }
+      }
+
+      // 2. Dropped onto a sittable bench / fountain rim / indoor chair? Sit right down!
+      if (!state.activeHouseId) {
+        const seat = findNearestSeat(v.x, v.y, 44, v.id);
+        if (seat) {
+          v.x = seat.x;
+          v.y = seat.y;
+          v.targetX = seat.x;
+          v.targetY = seat.y;
+          v.facing = seat.facing;
+          v.isSitting = true;
+          v.seatId = seat.id;
+        }
+      } else {
+        const inSeat = INTERIOR_SEATS.find((s) => Math.hypot(v.x - s.x, v.y - s.y) < 38);
+        if (inSeat) {
+          v.x = inSeat.x; v.y = inSeat.y;
+          v.targetX = inSeat.x; v.targetY = inSeat.y;
+          v.facing = inSeat.facing;
+          v.isSitting = inSeat.id !== 'in_rug';
+        }
+      }
+
       persistNow();
 
-      // Tomodachi Life magic: drop two villagers near each other -> instant 3-turn back-and-forth conversation!
+      // 3. Dropped near another villager? Instant locked 3-turn conversation!
       let neighbor = null;
       let bestDist = 135;
       for (const other of state.villagers) {
         if (other.id === v.id || other.isPickedUp) continue;
+        if (other.insideHouseId !== v.insideHouseId) continue;
         const d = Math.hypot(other.x - v.x, other.y - v.y);
         if (d < bestDist) { bestDist = d; neighbor = other; }
       }
       if (neighbor) {
-        // Nudge slightly apart if dropped right on top of each other so both heads & ribbons are super clear
-        if (bestDist < 46) {
+        if (bestDist < 46 && !v.isSitting) {
           const sign = v.x >= neighbor.x ? 1 : -1;
           v.x = clamp(neighbor.x + sign * 52, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
           v.targetX = v.x;
         }
         runVillagerConversation(v, neighbor, { droppedTogether: true, turns: 3 });
       } else if (!getActiveSpeakerId()) {
-        const place = nearestLandmark(v).name;
-        triggerSpeech(v, `Whoa! Thanks for the lift over to ${place}!`);
+        if (v.isSitting) {
+          const seat = SEATS.find((s) => s.id === v.seatId);
+          triggerSpeech(v, `Ooh, nice seat by the ${seat ? seat.label : 'table'}!`);
+        } else {
+          const place = nearestLandmark(v).name;
+          triggerSpeech(v, `Whoa! Thanks for the lift over to ${place}!`);
+        }
       }
     } else if (dragGrabDist <= 7) {
       openChatPanel(v.id);
@@ -519,24 +800,41 @@ window.addEventListener('pointerup', (e) => {
     const hit = findVillagerAt(w.x, w.y);
     if (hit) {
       openChatPanel(hit.id);
-    } else if (state.controlledId) {
-      const me = state.villagers.find((v) => v.id === state.controlledId);
+      return;
+    }
+    const house = findHouseAt(w.x, w.y);
+    if (house) {
+      enterHouse(house.id);
+      return;
+    }
+    if (state.controlledId) {
+      const me = state.villagers.find((v) => v.id === state.controlledId && !v.insideHouseId);
       if (me) {
-        const safe = avoidPond(
-          clamp(w.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
-          clamp(w.y, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
-        );
-        me.targetX = safe.x;
-        me.targetY = safe.y;
-        playSfx('step', { volume: 0.18 });
+        me.isSitting = false;
+        me.seatId = null;
+        const seat = findNearestSeat(w.x, w.y, 34, me.id);
+        if (seat) {
+          me.seatId = seat.id;
+          me.targetX = seat.x;
+          me.targetY = seat.y;
+        } else {
+          const safe = avoidObstacles(
+            clamp(w.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+            clamp(w.y, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
+          );
+          me.targetX = safe.x;
+          me.targetY = safe.y;
+        }
+        playSfx('step', { volume: 0.16 });
       }
     }
   }
 });
 
 canvas.addEventListener('wheel', (e) => {
+  if (state.activeHouseId) return;
   e.preventDefault();
-  camera.zoom = clamp(camera.zoom - Math.sign(e.deltaY) * 0.08, 0.58, 1.65);
+  camera.zoom = clamp(camera.zoom - Math.sign(e.deltaY) * 0.08, 0.78, 1.65);
 }, { passive: false });
 
 miniCanvas.addEventListener('click', (e) => {
@@ -553,21 +851,26 @@ miniCanvas.addEventListener('click', (e) => {
 
 document.getElementById('whisper-bar').addEventListener('click', () => {
   const speaker = state.villagers.find((v) => v.id === state.lastSpeakerId);
-  if (speaker) {
-    playSfx('click', { volume: 0.22 });
+  if (!speaker) return;
+  playSfx('click', { volume: 0.22 });
+  if (speaker.insideHouseId) {
+    enterHouse(speaker.insideHouseId);
+  } else {
+    exitHouse();
     if (state.controlledId) setWalkMode(null);
     panTo(speaker.x, speaker.y);
   }
 });
 
 window.addEventListener('keydown', (e) => {
+  if (e.code === 'Escape' && state.activeHouseId) { exitHouse(); return; }
   if (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
   state.keys.add(e.code);
 });
 window.addEventListener('keyup', (e) => state.keys.delete(e.code));
 
 /* ==========================================================================
-   Focused Villager Chat & Memory Panel
+   Focused Villager Chat, Memories, Bonds & Remove Villager
    ========================================================================== */
 const chatPanel = document.getElementById('chat-panel');
 const chatLog = document.getElementById('chat-log');
@@ -578,10 +881,10 @@ function openChatPanel(villagerId) {
   chatPanel.hidden = false;
   playSfx('select', { volume: 0.3 });
   const v = state.villagers.find((x) => x.id === villagerId);
-  if (v) {
+  if (v && !v.insideHouseId) {
     v.targetX = v.x;
     v.targetY = v.y;
-    if (!state.controlledId) panTo(v.x, v.y);
+    if (!state.controlledId && !state.activeHouseId) panTo(v.x, v.y);
   }
   renderChatPanel();
   chatInput.focus();
@@ -595,11 +898,13 @@ function renderChatPanel() {
   document.getElementById('chat-name').textContent = v.name;
   document.getElementById('chat-role').textContent = v.role;
   const place = nearestLandmark(v).name;
-  const voiceTag = v.voice?.mode === 'mimic' ? ' · MIMIC Cloned Voice' : '';
-  document.getElementById('chat-mood').textContent = `${v.mood} · Near ${place}${voiceTag}`;
+  const sitTag = v.isSitting ? ' · Sitting' : '';
+  const voiceTag = v.voice?.mode === 'mimic' ? ' · MIMIC Voice' : '';
+  document.getElementById('chat-mood').textContent = `${v.mood} · ${place}${sitTag}${voiceTag}`;
   document.getElementById('mem-count').textContent = String((v.memories || []).length);
 
   document.getElementById('btn-walk-as').textContent = state.controlledId === v.id ? 'Stop walking' : 'Walk as';
+  document.getElementById('btn-delete-villager').hidden = !v.isImported;
 
   chatLog.innerHTML = '';
   const history = v.chatHistory || [];
@@ -645,12 +950,24 @@ function renderChatPanel() {
   }
 }
 
+document.getElementById('btn-delete-villager').addEventListener('click', () => {
+  const idx = state.villagers.findIndex((v) => v.id === state.selectedId);
+  if (idx < 0) return;
+  playSfx('click', { volume: 0.3 });
+  if (state.controlledId === state.selectedId) setWalkMode(null);
+  state.villagers.splice(idx, 1);
+  state.selectedId = null;
+  chatPanel.hidden = true;
+  persistNow();
+});
+
 async function sendChatMessage(text) {
   unlockAudio();
   const clean = (text || '').trim();
   const v = state.villagers.find((x) => x.id === state.selectedId);
   if (!clean || !v) return;
 
+  conversationToken++;
   stopAllSpeech();
   const controlled = state.villagers.find((x) => x.id === state.controlledId);
   const speakerLabel = controlled && controlled.id !== v.id ? controlled.name : 'You';
@@ -722,6 +1039,11 @@ function setWalkMode(villagerId) {
 
   if (villagerId) {
     const me = state.villagers.find((v) => v.id === villagerId);
+    if (me && me.insideHouseId) {
+      const h = HOUSES.find((x) => x.id === me.insideHouseId);
+      if (h) bringVillagerOutside(me, h);
+    }
+    exitHouse();
     btn.classList.add('active-mode');
     icon.textContent = '●';
     label.textContent = me ? `Walking: ${me.name}` : 'Walking';
@@ -754,7 +1076,7 @@ document.getElementById('btn-sound').addEventListener('click', () => {
 });
 
 /* ==========================================================================
-   Mii-Style "+ Import Villager" Modal + Reliable MIMIC Voice Bridge
+   Mii-Style "+ Import Villager" Modal + Stoppable Voice Previews
    ========================================================================== */
 const modalImport = document.getElementById('modal-import');
 const previewCanvas = document.getElementById('preview-canvas');
@@ -767,16 +1089,8 @@ const draft = {
   voiceMode: 'mimic',
   recordedBlob: null,
   previewVillager: {
-    name: 'You',
-    color: ACCENT_COLORS[0],
-    accessory: 'beanie',
-    x: 110,
-    y: 175,
-    facing: 1,
-    mouthAngle: 0,
-    mouthTarget: 0,
-    isSpeaking: false,
-    blinkTimer: 2,
+    name: 'You', color: ACCENT_COLORS[0], accessory: 'beanie',
+    x: 110, y: 175, facing: 1, mouthAngle: 0, mouthTarget: 0, isSpeaking: false, blinkTimer: 2,
   },
 };
 
@@ -837,6 +1151,7 @@ function setVoiceModeTab(mode) {
 
 document.querySelectorAll('.vtab').forEach((btn) => {
   btn.addEventListener('click', () => {
+    stopVoicePreview();
     playSfx('click', { volume: 0.22 });
     setVoiceModeTab(btn.dataset.vmode);
   });
@@ -858,44 +1173,30 @@ document.getElementById('btn-test-flap').addEventListener('click', () => {
     pv.mouthTarget = step % 2 === 0 ? 0.92 : 0.14;
     if (step % 2 === 0) playPop();
     step++;
-    if (step > 8) {
-      clearInterval(iv);
-      pv.isSpeaking = false;
-      pv.mouthTarget = 0;
-    }
+    if (step > 8) { clearInterval(iv); pv.isSpeaking = false; pv.mouthTarget = 0; }
   }, 115);
 });
 
-// Preview / Stop saved MIMIC voice
 const btnPreviewMimic = document.getElementById('btn-preview-mimic');
 btnPreviewMimic.addEventListener('click', async () => {
   unlockAudio();
-  if (isPreviewPlaying()) {
-    stopVoicePreview();
-    return;
-  }
+  if (isPreviewPlaying()) { stopVoicePreview(); return; }
   const id = document.getElementById('sel-mimic-voice').value;
   if (!id) return;
   const profile = await getMimicVoice(id);
   if (profile) {
     btnPreviewMimic.textContent = '■';
-    btnPreviewMimic.title = 'Stop preview';
-    previewVoiceProfile(profile, () => {
-      btnPreviewMimic.textContent = '▶';
-      btnPreviewMimic.title = 'Hear saved voice clip';
-    });
+    previewVoiceProfile(profile, () => { btnPreviewMimic.textContent = '▶'; });
   }
 });
 
 document.getElementById('sel-mimic-voice').addEventListener('change', () => stopVoicePreview());
-
 document.getElementById('btn-refresh-mimic').addEventListener('click', async () => {
   stopVoicePreview();
   playSfx('click', { volume: 0.22 });
   await populateVoiceSelectors();
 });
 
-// Preview / Stop selected Natural TTS voice
 const btnPreviewTts = document.getElementById('btn-preview-tts');
 btnPreviewTts.addEventListener('click', () => {
   unlockAudio();
@@ -912,8 +1213,7 @@ btnPreviewTts.addEventListener('click', () => {
       pitch: Number(document.getElementById('rng-pitch').value) || 1.0,
       rate: Number(document.getElementById('rng-rate').value) || 1.0,
     },
-    isSpeaking: false,
-    mouthTarget: 0,
+    isSpeaking: false, mouthTarget: 0,
   };
   btnPreviewTts.textContent = '■';
   speakAsVillager(dummy, 'Hello from AI Village! Nice to meet you.', {
@@ -922,7 +1222,6 @@ btnPreviewTts.addEventListener('click', () => {
   });
 });
 
-// Quick built-in mic recorder + Upload Audio File
 let quickRec = null;
 let quickChunks = [];
 const btnQuickRec = document.getElementById('btn-quick-rec');
@@ -930,10 +1229,7 @@ const quickStatus = document.getElementById('quick-rec-status');
 
 btnQuickRec.addEventListener('click', async () => {
   unlockAudio();
-  if (quickRec && quickRec.state === 'recording') {
-    quickRec.stop();
-    return;
-  }
+  if (quickRec && quickRec.state === 'recording') { quickRec.stop(); return; }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     quickChunks = [];
@@ -1003,7 +1299,6 @@ document.getElementById('btn-add-villager').addEventListener('click', async () =
   quickStatus.textContent = 'Record your voice or upload any short audio clip to clone it on-device.';
   modalImport.hidden = false;
   await populateVoiceSelectors();
-  // If user has MIMIC voices saved, default to MIMIC tab; otherwise Natural TTS / Record
   const mimicVoices = await listMimicVoices();
   setVoiceModeTab(mimicVoices.length > 0 ? 'mimic' : 'record');
   cancelAnimationFrame(previewRaf);
@@ -1028,7 +1323,6 @@ document.getElementById('btn-create-villager').addEventListener('click', async (
   createBtn.textContent = 'Preparing…';
 
   try {
-    // Auto-stop mic if user clicked Drop while still recording
     if (quickRec && quickRec.state === 'recording') {
       await new Promise((res) => {
         const prev = quickRec.onstop;
@@ -1044,14 +1338,10 @@ document.getElementById('btn-create-villager').addEventListener('click', async (
     let voice = { mode: 'tts', pitch: 1.0, rate: 1.0 };
     if (draft.voiceMode === 'mimic') {
       const mimicId = document.getElementById('sel-mimic-voice').value;
-      if (mimicId) {
-        voice = { mode: 'mimic', mimicId, pitch: 1.0, rate: 1.0 };
-      }
-    } else if (draft.voiceMode === 'record') {
-      if (draft.recordedBlob) {
-        const saved = await saveQuickMimicVoice(name, draft.recordedBlob);
-        voice = { mode: 'mimic', mimicId: saved.id, pitch: 1.0, rate: 1.0 };
-      }
+      if (mimicId) voice = { mode: 'mimic', mimicId, pitch: 1.0, rate: 1.0 };
+    } else if (draft.voiceMode === 'record' && draft.recordedBlob) {
+      const saved = await saveQuickMimicVoice(name, draft.recordedBlob);
+      voice = { mode: 'mimic', mimicId: saved.id, pitch: 1.0, rate: 1.0 };
     } else if (draft.voiceMode === 'tts') {
       voice = {
         mode: 'tts',
@@ -1061,31 +1351,21 @@ document.getElementById('btn-create-villager').addEventListener('click', async (
       };
     }
 
+    // Replace any existing imported villager with the same name so there are no accidental duplicates!
+    state.villagers = state.villagers.filter(
+      (v) => !(v.isImported && v.name.trim().toLowerCase() === name.toLowerCase())
+    );
+
     const newVillager = {
       id: 'v_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-      name,
-      role,
-      bio,
-      color: draft.color,
-      accessory: draft.accessory,
-      voice,
-      home: 'square',
-      mood: 'Excited',
-      x: (Math.random() - 0.5) * 70,
-      y: 45 + (Math.random() - 0.5) * 30,
-      targetX: 0,
-      targetY: 50,
-      facing: 1,
-      walkPhase: 0,
-      blinkTimer: 2,
-      mouthAngle: 0,
-      mouthTarget: 0,
-      isSpeaking: false,
-      idleTimer: 3,
+      name, role, bio, color: draft.color, accessory: draft.accessory, voice,
+      home: 'fountain', mood: 'Excited',
+      x: 0, y: 68, targetX: 0, targetY: 68,
+      facing: 1, walkPhase: 0, blinkTimer: 2, mouthAngle: 0, mouthTarget: 0,
+      isSpeaking: false, isSitting: false, seatId: null, insideHouseId: null, inConversation: false,
+      idleTimer: 4,
       memories: [{ text: `Just arrived in AI Village as the new ${role}!`, withWhom: 'Village', ts: Date.now() }],
-      bonds: {},
-      chatHistory: [],
-      isImported: true,
+      bonds: {}, chatHistory: [], isImported: true,
     };
 
     state.villagers.push(newVillager);
@@ -1094,17 +1374,18 @@ document.getElementById('btn-create-villager').addEventListener('click', async (
     document.getElementById('inp-v-bio').value = '';
     modalImport.hidden = true;
     cancelAnimationFrame(previewRaf);
+    exitHouse();
     playSfx('arrive', { volume: 0.45 });
     persistNow();
 
     if (voice.mode === 'mimic' && settings.useMimicEngine !== false) {
-      preloadMimicEngine();
+      prewarmMimicVoices([newVillager]);
     }
     if (document.getElementById('chk-walk-immediately').checked) {
       setWalkMode(newVillager.id);
     }
     openChatPanel(newVillager.id);
-    triggerSpeech(newVillager, `Hey everyone! I'm ${name}, excited to be in AI Village!`);
+    triggerSpeech(newVillager, `Hey everyone! I'm ${name}, glad to be here!`);
   } catch (err) {
     importErrEl.textContent = err.message || 'Could not import villager.';
     importErrEl.hidden = false;
@@ -1213,14 +1494,14 @@ function escapeHtml(s) {
 }
 
 /* ==========================================================================
-   Bootstrap Village
+   Bootstrap Village + Pre-Warm Imported MIMIC Voices Immediately!
    ========================================================================== */
 async function boot() {
   const saved = loadLocalVillage();
   if (!hydrateVillage(saved)) {
     state.villagers = createFoundingVillagers();
-    persistNow();
   }
+  persistNow();
 
   if (settings.firebaseUrl) {
     connectSharedVillage(
@@ -1234,13 +1515,18 @@ async function boot() {
     );
   }
 
+  // Pre-warm Fast 18M ONNX worker & pre-encode any imported MIMIC voices right away!
+  if (settings.useMimicEngine !== false) {
+    prewarmMimicVoices(state.villagers);
+  }
+
   updateMeta();
   requestAnimationFrame(loop);
 
   setTimeout(() => {
-    const kip = state.villagers.find((v) => v.id === 'v_kip') || state.villagers[0];
-    if (kip && !getActiveSpeakerId()) {
-      triggerSpeech(kip, 'Welcome to AI Village! Click any of us to talk, or explore the map.');
+    const milo = state.villagers.find((v) => v.id === 'v_milo') || state.villagers[0];
+    if (milo && !getActiveSpeakerId()) {
+      triggerSpeech(milo, 'Welcome to AI Village! Click a house to go inside, or drag us together to chat.');
     }
   }, 1200);
 }
