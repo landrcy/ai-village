@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/style.css?v=1" />
+  <link rel="stylesheet" href="css/style.css?v=2" />
 </head>
 <body>
   <div id="app">
@@ -19,7 +19,7 @@
     <header class="hud-top">
       <div class="brand-cluster">
         <h1 class="brand-title">AI Village</h1>
-        <span class="brand-meta" id="village-meta">8 villagers · Local</span>
+        <span class="brand-meta" id="village-meta">12 villagers · Local</span>
       </div>
 
       <nav class="hud-actions" aria-label="Village Controls">
@@ -40,12 +40,18 @@
       </nav>
     </header>
 
+    <!-- Live MIMIC voice-cloning progress toast -->
+    <div class="mimic-toast" id="mimic-toast" hidden>
+      <span class="toast-dot"></span>
+      <span id="mimic-toast-text">Loading MIMIC voice…</span>
+    </div>
+
     <!-- Walk mode subtle hint -->
     <div class="walk-hint" id="walk-hint" hidden>
       Walking as <strong id="walk-name">You</strong> · Use <kbd>WASD</kbd> or click anywhere to walk · Click a villager to talk
     </div>
 
-    <!-- Bottom-left minimalist villager inspector & chat sheet (slides in when clicking a villager) -->
+    <!-- Bottom-left minimalist villager inspector & chat sheet -->
     <aside class="chat-panel" id="chat-panel" hidden aria-label="Villager Conversation">
       <div class="chat-header">
         <div class="chat-identity">
@@ -55,7 +61,7 @@
               <h2 class="chat-name" id="chat-name">Milo</h2>
               <span class="chat-role" id="chat-role">Baker</span>
             </div>
-            <p class="chat-mood" id="chat-mood">Content · Near the Bakery</p>
+            <p class="chat-mood" id="chat-mood">Warm · Near Milo’s Bakery</p>
           </div>
         </div>
         <div class="chat-header-actions">
@@ -72,6 +78,11 @@
 
       <div class="chat-body" id="tab-talk">
         <div class="chat-log" id="chat-log"></div>
+        <div class="quick-prompts" id="quick-prompts">
+          <button type="button" class="qchip" data-q="What do you remember?">What do you remember?</button>
+          <button type="button" class="qchip" data-q="Any village news?">Any news?</button>
+          <button type="button" class="qchip" data-q="Tell me about yourself">About you</button>
+        </div>
         <form class="chat-form" id="chat-form">
           <input type="text" id="chat-input" placeholder="Say something to them…" autocomplete="off" maxlength="220" />
           <button type="submit" class="send-btn" id="btn-send">Speak</button>
@@ -87,9 +98,14 @@
       </div>
     </aside>
 
-    <!-- Subtle bottom-right live village whisper feed (can collapse) -->
-    <div class="whisper-bar" id="whisper-bar">
-      <span class="whisper-label" id="whisper-text">The village is waking up…</span>
+    <!-- Bottom-right interactive Village Minimap & Click-to-Focus Whisper Pill -->
+    <div class="bottom-right-stack">
+      <button type="button" class="whisper-bar" id="whisper-bar" title="Click to pan camera to whoever is speaking">
+        <span class="whisper-label" id="whisper-text">Click any villager to talk, or drag to explore…</span>
+      </button>
+      <div class="minimap-card" title="Click anywhere on the map to explore">
+        <canvas id="minimap-canvas" width="168" height="94"></canvas>
+      </div>
     </div>
   </div>
 
@@ -99,7 +115,7 @@
       <div class="modal-head">
         <div>
           <h2 id="import-title">Import a Villager</h2>
-          <p class="modal-sub">Create your stickman and attach your MIMIC voice clone or a TTS voice.</p>
+          <p class="modal-sub">Create your stickman and attach a MIMIC voice clone, audio clip, or natural TTS voice.</p>
         </div>
         <button class="ghost-btn" id="btn-close-import" aria-label="Close">✕</button>
       </div>
@@ -143,41 +159,53 @@
           <div class="field">
             <label>Voice Source</label>
             <div class="voice-mode-tabs" id="voice-mode-tabs">
-              <button type="button" class="vtab active" data-vmode="mimic">MIMIC Voice</button>
-              <button type="button" class="vtab" data-vmode="record">Record Mic</button>
-              <button type="button" class="vtab" data-vmode="tts">Browser TTS</button>
+              <button type="button" class="vtab active" data-vmode="mimic">MIMIC Saved</button>
+              <button type="button" class="vtab" data-vmode="record">Record / Upload</button>
+              <button type="button" class="vtab" data-vmode="tts">Natural TTS</button>
             </div>
 
             <!-- MIMIC Saved Voices -->
             <div class="voice-pane" id="vpane-mimic">
-              <select id="sel-mimic-voice"></select>
+              <div class="voice-row">
+                <select id="sel-mimic-voice"></select>
+                <button type="button" class="pill-btn btn-sm" id="btn-preview-mimic" title="Hear saved voice clip">▶</button>
+                <button type="button" class="pill-btn btn-sm" id="btn-refresh-mimic" title="Reload voices from MIMIC">↻</button>
+              </div>
               <p class="field-hint" id="mimic-hint">
-                Reads voices saved in <a href="https://landrcy.github.io/mimic/" target="_blank" rel="noopener">MIMIC</a> automatically on this browser.
+                Automatically reads voices saved in <a href="https://landrcy.github.io/mimic/" target="_blank" rel="noopener">MIMIC</a> on this browser.
               </p>
             </div>
 
-            <!-- Direct Mic Recorder -->
+            <!-- Direct Mic Recorder OR Upload Audio File -->
             <div class="voice-pane" id="vpane-record" hidden>
               <div class="rec-row">
-                <button type="button" class="pill-btn" id="btn-quick-rec">● Record 6–12s Clip</button>
-                <span class="field-hint" id="quick-rec-status">Ready to record your voice</span>
+                <button type="button" class="pill-btn" id="btn-quick-rec">● Record 6–12s</button>
+                <label class="pill-btn file-pill">
+                  Upload .WAV/.MP3
+                  <input type="file" id="inp-upload-voice" accept="audio/*" hidden />
+                </label>
               </div>
-              <p class="field-hint">Saves directly into MIMIC &amp; clones your voice on-device when your villager speaks.</p>
+              <p class="field-hint" id="quick-rec-status">Record your voice or upload any short audio clip to clone it on-device.</p>
             </div>
 
-            <!-- Built-in Browser TTS -->
+            <!-- Built-in Natural TTS -->
             <div class="voice-pane" id="vpane-tts" hidden>
-              <select id="sel-tts-voice"></select>
+              <div class="voice-row">
+                <select id="sel-tts-voice"></select>
+                <button type="button" class="pill-btn btn-sm" id="btn-preview-tts" title="Test this TTS voice">▶</button>
+              </div>
               <div class="slider-pair">
-                <label>Pitch <span id="lbl-pitch">1.0</span>
-                  <input type="range" id="rng-pitch" min="0.6" max="1.6" step="0.05" value="1.0" />
+                <label>Pitch <span id="lbl-pitch">1.00</span>
+                  <input type="range" id="rng-pitch" min="0.80" max="1.25" step="0.02" value="1.00" />
                 </label>
-                <label>Speed <span id="lbl-rate">1.0</span>
-                  <input type="range" id="rng-rate" min="0.8" max="1.35" step="0.05" value="1.0" />
+                <label>Speed <span id="lbl-rate">1.00</span>
+                  <input type="range" id="rng-rate" min="0.85" max="1.20" step="0.02" value="1.00" />
                 </label>
               </div>
             </div>
           </div>
+
+          <p class="field-hint import-err" id="import-error" hidden></p>
 
           <div class="modal-foot">
             <label class="check-inline">
@@ -226,7 +254,7 @@
             <input type="checkbox" id="chk-mimic-engine" checked />
             <span>Use on-device MIMIC neural voice cloning for imported voices</span>
           </label>
-          <p class="field-hint" id="mimic-engine-status">Idle — loads cached Pocket TTS only when a MIMIC villager speaks.</p>
+          <p class="field-hint" id="mimic-engine-status">Idle — loads cached Pocket TTS automatically when a MIMIC villager speaks.</p>
         </div>
       </section>
 
@@ -252,6 +280,6 @@
     </div>
   </div>
 
-  <script type="module" src="js/app.js?v=1"></script>
+  <script type="module" src="js/app.js?v=2"></script>
 </body>
 </html>

@@ -1,8 +1,7 @@
 /* ==========================================================================
-   app.js — AI Village Main Controller
-   Wires together the minimalist 2D village, R.E.P.O. flapping stickmen,
-   falling-letter speech, real Foley SFX, autonomous AI banter, Walk/Observe
-   modes, Mii + MIMIC voice importer, and Shared Firebase Village sync.
+   app.js — AI Village v2 Controller
+   Expanded 12-villager world, interactive minimap, focused zero-confusion
+   talking system, smart natural voices, and reliable MIMIC voice importing!
    ========================================================================== */
 
 import {
@@ -16,13 +15,17 @@ import {
   generateDirectReply,
   generateVillageBanter,
 } from './ai-brain.js';
-import { renderVillage, drawStickman, WORLD_BOUNDS } from './village-renderer.js';
+import { renderVillage, renderMinimap, drawStickman, WORLD_BOUNDS } from './village-renderer.js';
 import { FallingTextSystem } from './falling-text.js';
 import {
   listMimicVoices,
+  getMimicVoice,
   saveQuickMimicVoice,
+  previewVoiceProfile,
+  preloadMimicEngine,
   getBrowserVoices,
   speakAsVillager,
+  stopAllSpeech,
   getActiveSpeakerId,
   onMimicEngineStatus,
 } from './mimic-bridge.js';
@@ -37,11 +40,10 @@ import {
 } from './sync.js';
 import { unlockAudio, playSfx, playPop, setMuted, isMuted } from './sfx.js';
 
-/* ==========================================================================
-   State
-   ========================================================================== */
 const canvas = document.getElementById('village-canvas');
 const ctx = canvas.getContext('2d');
+const miniCanvas = document.getElementById('minimap-canvas');
+const miniCtx = miniCanvas.getContext('2d');
 
 const settings = Object.assign(
   { brainMode: 'hybrid', apiKey: '', apiUrl: '', firebaseUrl: '', useMimicEngine: true },
@@ -54,8 +56,8 @@ const state = {
   selectedId: null,
   hoveredId: null,
   controlledId: null,
-  banterCooldown: 3.5,
-  dayStart: Date.now(),
+  lastSpeakerId: null,
+  banterCooldown: 4.5,
   keys: new Set(),
   stepSoundTimer: 0,
 };
@@ -63,7 +65,9 @@ const state = {
 const camera = {
   x: 0,
   y: 10,
-  zoom: 1.05,
+  targetX: null,
+  targetY: null,
+  zoom: 0.96,
   dragging: false,
   dragStartX: 0,
   dragStartY: 0,
@@ -77,6 +81,7 @@ const camera = {
    ========================================================================== */
 function serializeVillage() {
   return {
+    version: 2,
     updatedAt: Date.now(),
     villagers: state.villagers.map((v) => ({
       id: v.id,
@@ -106,9 +111,9 @@ function hydrateVillage(snapshot) {
     return {
       ...raw,
       x: prev ? prev.x : (raw.x ?? 0),
-      y: prev ? prev.y : (raw.y ?? 30),
+      y: prev ? prev.y : (raw.y ?? 20),
       targetX: prev ? prev.targetX : (raw.x ?? 0),
-      targetY: prev ? prev.targetY : (raw.y ?? 30),
+      targetY: prev ? prev.targetY : (raw.y ?? 20),
       facing: prev ? prev.facing : 1,
       walkPhase: prev ? prev.walkPhase : Math.random() * 6.28,
       blinkTimer: prev ? prev.blinkTimer : (1 + Math.random() * 4),
@@ -121,6 +126,14 @@ function hydrateVillage(snapshot) {
       chatHistory: raw.chatHistory || [],
     };
   });
+
+  // Upgrade v1 local saves by adding the 4 new founding villagers without losing imported ones!
+  const founders = createFoundingVillagers();
+  const haveIds = new Set(state.villagers.map((v) => v.id));
+  for (const f of founders) {
+    if (!haveIds.has(f.id)) state.villagers.push(f);
+  }
+
   updateMeta();
   if (state.selectedId) renderChatPanel();
   return true;
@@ -139,19 +152,24 @@ function updateMeta() {
   el.textContent = `${state.villagers.length} villagers · ${syncWord}`;
 }
 
-function setWhisper(text) {
+function setWhisper(text, speakerId = null) {
   const el = document.getElementById('whisper-text');
   if (el) el.textContent = text;
+  if (speakerId) state.lastSpeakerId = speakerId;
+}
+
+function panTo(wx, wy) {
+  camera.targetX = clamp(wx, -780, 780);
+  camera.targetY = clamp(wy, -340, 340);
 }
 
 /* ==========================================================================
-   Speech Trigger (Coordinates R.E.P.O. Head Flap + Falling Letters + TTS)
+   Focused Speech Trigger (Crisp Speech Ribbon -> Falling Letters + TTS)
    ========================================================================== */
 async function triggerSpeech(villager, text, { whisperPrefix = '' } = {}) {
   const clean = (text || '').trim();
   if (!clean) return;
-  if (whisperPrefix) setWhisper(`${whisperPrefix}: “${clean}”`);
-  else setWhisper(`${villager.name}: “${clean}”`);
+  setWhisper(whisperPrefix ? `${whisperPrefix}: “${clean}”` : `${villager.name}: “${clean}”`, villager.id);
 
   playPop();
   state.fallingText.speakPhrase(villager, clean, { accent: villager.color });
@@ -159,7 +177,7 @@ async function triggerSpeech(villager, text, { whisperPrefix = '' } = {}) {
   await speakAsVillager(villager, clean, {
     useMimicEngine: settings.useMimicEngine !== false,
     onEnd: () => {
-      setTimeout(() => state.fallingText.releaseFor(villager.id), 450);
+      setTimeout(() => state.fallingText.releaseFor(villager.id), 900);
     },
   });
 }
@@ -185,7 +203,7 @@ function screenToWorld(sx, sy) {
 
 function findVillagerAt(wx, wy) {
   let best = null;
-  let bestD = 32;
+  let bestD = 34;
   for (const v of state.villagers) {
     const d = Math.hypot(wx - v.x, wy - (v.y - 26));
     if (d < bestD) { bestD = d; best = v; }
@@ -207,30 +225,47 @@ function loop(now) {
   state.fallingText.update(dt);
   updateAutonomousDirector(dt);
 
-  // Smooth camera follow when walking as a villager
-  if (state.controlledId && !camera.dragging) {
-    const me = state.villagers.find((v) => v.id === state.controlledId);
-    if (me) {
-      camera.x += (me.x - camera.x) * Math.min(1, dt * 4.5);
-      camera.y += (me.y - 10 - camera.y) * Math.min(1, dt * 4.5);
+  if (!camera.dragging) {
+    if (state.controlledId) {
+      const me = state.villagers.find((v) => v.id === state.controlledId);
+      if (me) {
+        camera.x += (me.x - camera.x) * Math.min(1, dt * 4.5);
+        camera.y += (me.y - 10 - camera.y) * Math.min(1, dt * 4.5);
+      }
+    } else if (camera.targetX !== null && camera.targetY !== null) {
+      camera.x += (camera.targetX - camera.x) * Math.min(1, dt * 5.2);
+      camera.y += (camera.targetY - camera.y) * Math.min(1, dt * 5.2);
+      if (Math.hypot(camera.targetX - camera.x, camera.targetY - camera.y) < 3) {
+        camera.targetX = null;
+        camera.targetY = null;
+      }
     }
   }
 
   renderVillage(ctx, window.innerWidth, window.innerHeight, camera, state, time);
+  renderMinimap(miniCtx, miniCanvas.width, miniCanvas.height, state, camera);
   requestAnimationFrame(loop);
+}
+
+function avoidPond(x, y) {
+  // Keep villagers on the shore of Mirror Pond (355, 175)
+  const dx = (x - 355) / 104;
+  const dy = (y - 175) / 52;
+  const d = Math.hypot(dx, dy);
+  if (d < 1.0 && d > 0.001) {
+    return { x: 355 + (dx / d) * 106, y: 175 + (dy / d) * 54 };
+  }
+  return { x, y };
 }
 
 function updateVillagers(dt) {
   for (const v of state.villagers) {
-    // Blink timer
     v.blinkTimer -= dt;
     if (v.blinkTimer < 0) v.blinkTimer = 2.6 + Math.random() * 4.2;
 
-    // Snappy spring-interpolated R.E.P.O. head flap!
     const target = v.isSpeaking ? v.mouthTarget : 0;
     v.mouthAngle += (target - v.mouthAngle) * Math.min(1, dt * 20);
 
-    // Player-controlled WASD movement
     if (v.id === state.controlledId) {
       let mx = 0, my = 0;
       if (state.keys.has('KeyW') || state.keys.has('ArrowUp')) my -= 1;
@@ -239,31 +274,33 @@ function updateVillagers(dt) {
       if (state.keys.has('KeyD') || state.keys.has('ArrowRight')) mx += 1;
       if (mx !== 0 || my !== 0) {
         const len = Math.hypot(mx, my);
-        const speed = 135;
-        v.x = clamp(v.x + (mx / len) * speed * dt, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
-        v.y = clamp(v.y + (my / len) * speed * dt, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY);
-        v.targetX = v.x;
-        v.targetY = v.y;
+        const speed = 155;
+        const nx = clamp(v.x + (mx / len) * speed * dt, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
+        const ny = clamp(v.y + (my / len) * speed * dt, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY);
+        const safe = avoidPond(nx, ny);
+        v.x = safe.x; v.y = safe.y;
+        v.targetX = v.x; v.targetY = v.y;
         if (Math.abs(mx) > 0.1) v.facing = mx > 0 ? 1 : -1;
         v.walkPhase += dt * 11;
         state.stepSoundTimer -= dt;
         if (state.stepSoundTimer <= 0) {
           state.stepSoundTimer = 0.34;
-          playSfx('step', { volume: 0.18, pitchVariance: 0.15 });
+          playSfx('step', { volume: 0.16, pitchVariance: 0.15 });
         }
         continue;
       }
     }
 
-    // Autonomous or click-to-move walking
     const dx = v.targetX - v.x;
     const dy = v.targetY - v.y;
     const dist = Math.hypot(dx, dy);
 
     if (dist > 3) {
-      const speed = v.id === state.controlledId ? 130 : 48;
-      v.x += (dx / dist) * Math.min(dist, speed * dt);
-      v.y += (dy / dist) * Math.min(dist, speed * dt);
+      const speed = v.id === state.controlledId ? 150 : 52;
+      const nx = v.x + (dx / dist) * Math.min(dist, speed * dt);
+      const ny = v.y + (dy / dist) * Math.min(dist, speed * dt);
+      const safe = avoidPond(nx, ny);
+      v.x = safe.x; v.y = safe.y;
       if (Math.abs(dx) > 1.5) v.facing = dx > 0 ? 1 : -1;
       v.walkPhase += dt * (v.id === state.controlledId ? 10 : 7.2);
     } else if (v.id !== state.controlledId && v.id !== state.selectedId) {
@@ -271,39 +308,41 @@ function updateVillagers(dt) {
       if (v.idleTimer <= 0) {
         v.idleTimer = 3.5 + Math.random() * 6.5;
         const lm = LANDMARKS[Math.floor(Math.random() * LANDMARKS.length)];
-        v.targetX = clamp(lm.x + (Math.random() - 0.5) * 110, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
-        v.targetY = clamp(lm.y + (Math.random() - 0.5) * 70, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY);
+        const safe = avoidPond(
+          clamp(lm.x + (Math.random() - 0.5) * 120, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+          clamp(lm.y + (Math.random() - 0.5) * 80, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
+        );
+        v.targetX = safe.x;
+        v.targetY = safe.y;
       }
     }
   }
 }
 
 function updateAutonomousDirector(dt) {
-  if (getActiveSpeakerId()) return; // One speaker at a time for crisp clarity
+  // Pause background chatter while user is actively chatting with a villager!
+  if (state.selectedId || getActiveSpeakerId()) return;
+
   state.banterCooldown -= dt;
   if (state.banterCooldown > 0) return;
-  state.banterCooldown = 8.5 + Math.random() * 6.5;
+  state.banterCooldown = 8.5 + Math.random() * 5.5;
 
-  // Find a pair of nearby non-controlled villagers to converse!
   const candidates = state.villagers.filter((v) => v.id !== state.controlledId);
   if (candidates.length < 2) return;
 
   let pair = null;
-  for (let tries = 0; tries < 10; tries++) {
+  for (let tries = 0; tries < 14; tries++) {
     const a = candidates[Math.floor(Math.random() * candidates.length)];
-    const b = candidates.find((x) => x.id !== a.id && Math.hypot(x.x - a.x, x.y - a.y) < 165);
+    const b = candidates.find((x) => x.id !== a.id && Math.hypot(x.x - a.x, x.y - a.y) < 185);
     if (b) { pair = [a, b]; break; }
   }
 
-  // If no pair is close, gently nudge two villagers toward Town Square to meet
   if (!pair) {
     const a = candidates[Math.floor(Math.random() * candidates.length)];
     const b = candidates.find((x) => x.id !== a.id);
     if (a && b) {
-      a.targetX = -26 + (Math.random() - 0.5) * 20;
-      a.targetY = 44 + (Math.random() - 0.5) * 16;
-      b.targetX = 26 + (Math.random() - 0.5) * 20;
-      b.targetY = 44 + (Math.random() - 0.5) * 16;
+      a.targetX = -32; a.targetY = 38;
+      b.targetX = 32; b.targetY = 38;
     }
     return;
   }
@@ -329,11 +368,13 @@ function clamp(v, min, max) {
 }
 
 /* ==========================================================================
-   Canvas Pointer & Keyboard Controls
+   Canvas, Minimap & Whisper Pointer Controls
    ========================================================================== */
 canvas.addEventListener('pointerdown', (e) => {
   unlockAudio();
   camera.dragging = true;
+  camera.targetX = null;
+  camera.targetY = null;
   camera.dragStartX = e.clientX;
   camera.dragStartY = e.clientY;
   camera.camStartX = camera.x;
@@ -346,8 +387,8 @@ window.addEventListener('pointermove', (e) => {
     const dx = e.clientX - camera.dragStartX;
     const dy = e.clientY - camera.dragStartY;
     camera.movedDist = Math.hypot(dx, dy);
-    camera.x = clamp(camera.camStartX - dx / camera.zoom, -420, 420);
-    camera.y = clamp(camera.camStartY - dy / camera.zoom, -220, 220);
+    camera.x = clamp(camera.camStartX - dx / camera.zoom, -780, 780);
+    camera.y = clamp(camera.camStartY - dy / camera.zoom, -360, 360);
   } else {
     const w = screenToWorld(e.clientX, e.clientY);
     const hit = findVillagerAt(w.x, w.y);
@@ -367,9 +408,13 @@ window.addEventListener('pointerup', (e) => {
     } else if (state.controlledId) {
       const me = state.villagers.find((v) => v.id === state.controlledId);
       if (me) {
-        me.targetX = clamp(w.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
-        me.targetY = clamp(w.y, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY);
-        playSfx('step', { volume: 0.2 });
+        const safe = avoidPond(
+          clamp(w.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX),
+          clamp(w.y, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY)
+        );
+        me.targetX = safe.x;
+        me.targetY = safe.y;
+        playSfx('step', { volume: 0.18 });
       }
     }
   }
@@ -377,9 +422,29 @@ window.addEventListener('pointerup', (e) => {
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  const delta = -Math.sign(e.deltaY) * 0.08;
-  camera.zoom = clamp(camera.zoom + delta, 0.72, 1.75);
+  camera.zoom = clamp(camera.zoom - Math.sign(e.deltaY) * 0.08, 0.58, 1.65);
 }, { passive: false });
+
+miniCanvas.addEventListener('click', (e) => {
+  unlockAudio();
+  playSfx('click', { volume: 0.22 });
+  const rect = miniCanvas.getBoundingClientRect();
+  const u = (e.clientX - rect.left - 8) / (rect.width - 16);
+  const v = (e.clientY - rect.top - 8) / (rect.height - 16);
+  const wx = WORLD_BOUNDS.minX + clamp(u, 0, 1) * (WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX);
+  const wy = WORLD_BOUNDS.minY + clamp(v, 0, 1) * (WORLD_BOUNDS.maxY - WORLD_BOUNDS.minY);
+  if (state.controlledId) setWalkMode(null);
+  panTo(wx, wy);
+});
+
+document.getElementById('whisper-bar').addEventListener('click', () => {
+  const speaker = state.villagers.find((v) => v.id === state.lastSpeakerId);
+  if (speaker) {
+    playSfx('click', { volume: 0.22 });
+    if (state.controlledId) setWalkMode(null);
+    panTo(speaker.x, speaker.y);
+  }
+});
 
 window.addEventListener('keydown', (e) => {
   if (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
@@ -388,7 +453,7 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => state.keys.delete(e.code));
 
 /* ==========================================================================
-   Villager Chat & Memory Inspector Panel
+   Focused Villager Chat & Memory Panel
    ========================================================================== */
 const chatPanel = document.getElementById('chat-panel');
 const chatLog = document.getElementById('chat-log');
@@ -397,7 +462,13 @@ const chatInput = document.getElementById('chat-input');
 function openChatPanel(villagerId) {
   state.selectedId = villagerId;
   chatPanel.hidden = false;
-  playSfx('select', { volume: 0.32 });
+  playSfx('select', { volume: 0.3 });
+  const v = state.villagers.find((x) => x.id === villagerId);
+  if (v) {
+    v.targetX = v.x;
+    v.targetY = v.y;
+    if (!state.controlledId) panTo(v.x, v.y);
+  }
   renderChatPanel();
   chatInput.focus();
 }
@@ -410,20 +481,18 @@ function renderChatPanel() {
   document.getElementById('chat-name').textContent = v.name;
   document.getElementById('chat-role').textContent = v.role;
   const place = nearestLandmark(v).name;
-  const voiceTag = v.voice?.mode === 'mimic' ? ' · MIMIC Voice' : '';
+  const voiceTag = v.voice?.mode === 'mimic' ? ' · MIMIC Cloned Voice' : '';
   document.getElementById('chat-mood').textContent = `${v.mood} · Near ${place}${voiceTag}`;
   document.getElementById('mem-count').textContent = String((v.memories || []).length);
 
-  const walkBtn = document.getElementById('btn-walk-as');
-  walkBtn.textContent = state.controlledId === v.id ? 'Stop walking' : 'Walk as';
+  document.getElementById('btn-walk-as').textContent = state.controlledId === v.id ? 'Stop walking' : 'Walk as';
 
-  // Talk log
   chatLog.innerHTML = '';
   const history = v.chatHistory || [];
   if (history.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'msg msg-ai';
-    empty.textContent = `Hi! I'm ${v.name}, the village ${v.role.toLowerCase()}. Say anything and I'll remember it.`;
+    empty.textContent = `Hi! I'm ${v.name}, the village ${v.role.toLowerCase()}. Say anything or tap a quick prompt below!`;
     chatLog.appendChild(empty);
   } else {
     for (const m of history) {
@@ -435,7 +504,6 @@ function renderChatPanel() {
   }
   chatLog.scrollTop = chatLog.scrollHeight;
 
-  // Memories list
   const memList = document.getElementById('memory-list');
   memList.innerHTML = '';
   for (const m of (v.memories || [])) {
@@ -445,7 +513,6 @@ function renderChatPanel() {
     memList.appendChild(li);
   }
 
-  // Bonds list
   const bondList = document.getElementById('bond-list');
   bondList.innerHTML = '';
   const entries = Object.entries(v.bonds || {}).sort((a, b) => b[1] - a[1]);
@@ -463,6 +530,40 @@ function renderChatPanel() {
     }
   }
 }
+
+async function sendChatMessage(text) {
+  unlockAudio();
+  const clean = (text || '').trim();
+  const v = state.villagers.find((x) => x.id === state.selectedId);
+  if (!clean || !v) return;
+
+  stopAllSpeech();
+  const controlled = state.villagers.find((x) => x.id === state.controlledId);
+  const speakerLabel = controlled && controlled.id !== v.id ? controlled.name : 'You';
+
+  v.chatHistory.push({ from: 'user', text: clean });
+  renderChatPanel();
+
+  if (controlled && controlled.id !== v.id) {
+    controlled.facing = v.x >= controlled.x ? 1 : -1;
+    v.facing = controlled.x >= v.x ? 1 : -1;
+    state.fallingText.speakPhrase(controlled, clean, { accent: controlled.color });
+  }
+
+  const reply = await generateDirectReply(v, clean, state.villagers, settings, speakerLabel);
+  v.chatHistory.push({ from: 'ai', text: reply });
+  playSfx('memory', { volume: 0.25 });
+  persistNow();
+  renderChatPanel();
+  await triggerSpeech(v, reply);
+}
+
+document.querySelectorAll('.qchip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    playSfx('click', { volume: 0.22 });
+    sendChatMessage(btn.dataset.q);
+  });
+});
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -484,41 +585,15 @@ document.getElementById('btn-close-chat').addEventListener('click', () => {
 
 document.getElementById('btn-walk-as').addEventListener('click', () => {
   playSfx('click', { volume: 0.3 });
-  if (state.controlledId === state.selectedId) {
-    setWalkMode(null);
-  } else {
-    setWalkMode(state.selectedId);
-  }
+  setWalkMode(state.controlledId === state.selectedId ? null : state.selectedId);
   renderChatPanel();
 });
 
 document.getElementById('chat-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  unlockAudio();
   const text = chatInput.value.trim();
-  const v = state.villagers.find((x) => x.id === state.selectedId);
-  if (!text || !v) return;
-
   chatInput.value = '';
-  const controlled = state.villagers.find((x) => x.id === state.controlledId);
-  const speakerLabel = controlled && controlled.id !== v.id ? controlled.name : 'You';
-
-  v.chatHistory.push({ from: 'user', text });
-  renderChatPanel();
-
-  // If user is walking as their own villager, let their stickman flap & speak too!
-  if (controlled && controlled.id !== v.id) {
-    controlled.facing = v.x >= controlled.x ? 1 : -1;
-    v.facing = controlled.x >= v.x ? 1 : -1;
-    state.fallingText.speakPhrase(controlled, text, { accent: controlled.color });
-  }
-
-  const reply = await generateDirectReply(v, text, state.villagers, settings, speakerLabel);
-  v.chatHistory.push({ from: 'ai', text: reply });
-  playSfx('memory', { volume: 0.25 });
-  persistNow();
-  renderChatPanel();
-  await triggerSpeech(v, reply);
+  await sendChatMessage(text);
 });
 
 /* ==========================================================================
@@ -565,11 +640,12 @@ document.getElementById('btn-sound').addEventListener('click', () => {
 });
 
 /* ==========================================================================
-   Mii-Style "+ Import Villager" Modal + MIMIC Voice Bridge
+   Mii-Style "+ Import Villager" Modal + Reliable MIMIC Voice Bridge
    ========================================================================== */
 const modalImport = document.getElementById('modal-import');
 const previewCanvas = document.getElementById('preview-canvas');
 const previewCtx = previewCanvas.getContext('2d');
+const importErrEl = document.getElementById('import-error');
 
 const draft = {
   color: ACCENT_COLORS[0],
@@ -607,7 +683,6 @@ function renderPreviewLoop(now) {
   previewRaf = requestAnimationFrame(renderPreviewLoop);
 }
 
-// Build color swatches & accessory chips
 const swatchRow = document.getElementById('color-swatches');
 ACCENT_COLORS.forEach((hex) => {
   const b = document.createElement('button');
@@ -638,16 +713,18 @@ ACCESSORIES.forEach((acc) => {
   accGrid.appendChild(b);
 });
 
-// Voice mode tabs
+function setVoiceModeTab(mode) {
+  draft.voiceMode = mode;
+  document.querySelectorAll('.vtab').forEach((t) => t.classList.toggle('active', t.dataset.vmode === mode));
+  document.getElementById('vpane-mimic').hidden = mode !== 'mimic';
+  document.getElementById('vpane-record').hidden = mode !== 'record';
+  document.getElementById('vpane-tts').hidden = mode !== 'tts';
+}
+
 document.querySelectorAll('.vtab').forEach((btn) => {
   btn.addEventListener('click', () => {
     playSfx('click', { volume: 0.22 });
-    draft.voiceMode = btn.dataset.vmode;
-    document.querySelectorAll('.vtab').forEach((t) => t.classList.remove('active'));
-    btn.classList.add('active');
-    document.getElementById('vpane-mimic').hidden = draft.voiceMode !== 'mimic';
-    document.getElementById('vpane-record').hidden = draft.voiceMode !== 'record';
-    document.getElementById('vpane-tts').hidden = draft.voiceMode !== 'tts';
+    setVoiceModeTab(btn.dataset.vmode);
   });
 });
 
@@ -675,7 +752,38 @@ document.getElementById('btn-test-flap').addEventListener('click', () => {
   }, 115);
 });
 
-// Quick built-in mic recorder inside Import modal
+// Preview saved MIMIC voice
+document.getElementById('btn-preview-mimic').addEventListener('click', async () => {
+  unlockAudio();
+  const id = document.getElementById('sel-mimic-voice').value;
+  if (!id) return;
+  const profile = await getMimicVoice(id);
+  if (profile) previewVoiceProfile(profile);
+});
+
+document.getElementById('btn-refresh-mimic').addEventListener('click', async () => {
+  playSfx('click', { volume: 0.22 });
+  await populateVoiceSelectors();
+});
+
+// Preview selected Natural TTS voice
+document.getElementById('btn-preview-tts').addEventListener('click', () => {
+  unlockAudio();
+  const dummy = {
+    id: 'preview',
+    voice: {
+      mode: 'tts',
+      voiceName: document.getElementById('sel-tts-voice').value || '',
+      pitch: Number(document.getElementById('rng-pitch').value) || 1.0,
+      rate: Number(document.getElementById('rng-rate').value) || 1.0,
+    },
+    isSpeaking: false,
+    mouthTarget: 0,
+  };
+  speakAsVillager(dummy, 'Hello from AI Village! Nice to meet you.', { useMimicEngine: false });
+});
+
+// Quick built-in mic recorder + Upload Audio File
 let quickRec = null;
 let quickChunks = [];
 const btnQuickRec = document.getElementById('btn-quick-rec');
@@ -695,8 +803,8 @@ btnQuickRec.addEventListener('click', async () => {
     quickRec.onstop = () => {
       stream.getTracks().forEach((t) => t.stop());
       draft.recordedBlob = new Blob(quickChunks, { type: quickRec.mimeType || 'audio/webm' });
-      btnQuickRec.textContent = '● Re-record Clip';
-      quickStatus.textContent = 'Voice clip ready — will save to MIMIC!';
+      btnQuickRec.textContent = '● Re-record';
+      quickStatus.textContent = 'Voice clip recorded — ready to clone!';
       playSfx('select', { volume: 0.35 });
     };
     quickRec.start();
@@ -707,6 +815,14 @@ btnQuickRec.addEventListener('click', async () => {
   }
 });
 
+document.getElementById('inp-upload-voice').addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  draft.recordedBlob = file;
+  quickStatus.textContent = `Loaded "${file.name}" — ready to clone!`;
+  playSfx('select', { volume: 0.3 });
+});
+
 async function populateVoiceSelectors() {
   const mimicSel = document.getElementById('sel-mimic-voice');
   const mimicVoices = await listMimicVoices();
@@ -714,7 +830,7 @@ async function populateVoiceSelectors() {
   if (mimicVoices.length === 0) {
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = 'No MIMIC voices saved yet — open MIMIC or use Record Mic';
+    opt.textContent = 'No MIMIC voices saved yet — record or upload one!';
     mimicSel.appendChild(opt);
   } else {
     for (const mv of mimicVoices) {
@@ -730,9 +846,9 @@ async function populateVoiceSelectors() {
   ttsSel.innerHTML = '';
   const def = document.createElement('option');
   def.value = '';
-  def.textContent = 'Auto-matched System TTS Voice';
+  def.textContent = 'Best Natural System Voice (Auto)';
   ttsSel.appendChild(def);
-  for (const bv of bVoices.slice(0, 30)) {
+  for (const bv of bVoices.slice(0, 24)) {
     const opt = document.createElement('option');
     opt.value = bv.name;
     opt.textContent = `${bv.name} (${bv.lang})`;
@@ -743,8 +859,14 @@ async function populateVoiceSelectors() {
 document.getElementById('btn-add-villager').addEventListener('click', async () => {
   unlockAudio();
   playSfx('click', { volume: 0.3 });
+  importErrEl.hidden = true;
+  draft.recordedBlob = null;
+  quickStatus.textContent = 'Record your voice or upload any short audio clip to clone it on-device.';
   modalImport.hidden = false;
   await populateVoiceSelectors();
+  // If user has MIMIC voices saved, default to MIMIC tab; otherwise Natural TTS / Record
+  const mimicVoices = await listMimicVoices();
+  setVoiceModeTab(mimicVoices.length > 0 ? 'mimic' : 'record');
   cancelAnimationFrame(previewRaf);
   previewRaf = requestAnimationFrame(renderPreviewLoop);
 });
@@ -757,70 +879,100 @@ document.getElementById('btn-close-import').addEventListener('click', () => {
 
 document.getElementById('btn-create-villager').addEventListener('click', async () => {
   unlockAudio();
-  const name = document.getElementById('inp-v-name').value.trim() || 'Traveler';
-  const role = document.getElementById('inp-v-role').value.trim() || 'Newcomer';
-  const bio = document.getElementById('inp-v-bio').value.trim() || 'A curious newcomer excited to meet everyone in AI Village.';
+  importErrEl.hidden = true;
+  const createBtn = document.getElementById('btn-create-villager');
+  createBtn.disabled = true;
+  createBtn.textContent = 'Preparing…';
 
-  let voice = { mode: 'tts', pitch: 1.0, rate: 1.0 };
-  if (draft.voiceMode === 'mimic') {
-    const mimicId = document.getElementById('sel-mimic-voice').value;
-    if (mimicId) voice = { mode: 'mimic', mimicId, pitch: 1.0, rate: 1.0 };
-  } else if (draft.voiceMode === 'record' && draft.recordedBlob) {
-    try {
-      const saved = await saveQuickMimicVoice(name, draft.recordedBlob);
-      voice = { mode: 'mimic', mimicId: saved.id, pitch: 1.0, rate: 1.0 };
-    } catch (_) {}
-  } else if (draft.voiceMode === 'tts') {
-    voice = {
-      mode: 'tts',
-      voiceName: document.getElementById('sel-tts-voice').value || '',
-      pitch: Number(document.getElementById('rng-pitch').value) || 1.0,
-      rate: Number(document.getElementById('rng-rate').value) || 1.0,
+  try {
+    // Auto-stop mic if user clicked Drop while still recording
+    if (quickRec && quickRec.state === 'recording') {
+      await new Promise((res) => {
+        const prev = quickRec.onstop;
+        quickRec.onstop = () => { if (prev) prev(); res(); };
+        quickRec.stop();
+      });
+    }
+
+    const name = document.getElementById('inp-v-name').value.trim() || 'Traveler';
+    const role = document.getElementById('inp-v-role').value.trim() || 'Newcomer';
+    const bio = document.getElementById('inp-v-bio').value.trim() || 'A curious newcomer excited to meet everyone in AI Village.';
+
+    let voice = { mode: 'tts', pitch: 1.0, rate: 1.0 };
+    if (draft.voiceMode === 'mimic') {
+      const mimicId = document.getElementById('sel-mimic-voice').value;
+      if (mimicId) {
+        voice = { mode: 'mimic', mimicId, pitch: 1.0, rate: 1.0 };
+      }
+    } else if (draft.voiceMode === 'record') {
+      if (draft.recordedBlob) {
+        const saved = await saveQuickMimicVoice(name, draft.recordedBlob);
+        voice = { mode: 'mimic', mimicId: saved.id, pitch: 1.0, rate: 1.0 };
+      }
+    } else if (draft.voiceMode === 'tts') {
+      voice = {
+        mode: 'tts',
+        voiceName: document.getElementById('sel-tts-voice').value || '',
+        pitch: Number(document.getElementById('rng-pitch').value) || 1.0,
+        rate: Number(document.getElementById('rng-rate').value) || 1.0,
+      };
+    }
+
+    const newVillager = {
+      id: 'v_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+      name,
+      role,
+      bio,
+      color: draft.color,
+      accessory: draft.accessory,
+      voice,
+      home: 'square',
+      mood: 'Excited',
+      x: (Math.random() - 0.5) * 70,
+      y: 45 + (Math.random() - 0.5) * 30,
+      targetX: 0,
+      targetY: 50,
+      facing: 1,
+      walkPhase: 0,
+      blinkTimer: 2,
+      mouthAngle: 0,
+      mouthTarget: 0,
+      isSpeaking: false,
+      idleTimer: 3,
+      memories: [{ text: `Just arrived in AI Village as the new ${role}!`, withWhom: 'Village', ts: Date.now() }],
+      bonds: {},
+      chatHistory: [],
+      isImported: true,
     };
+
+    state.villagers.push(newVillager);
+    document.getElementById('inp-v-name').value = '';
+    document.getElementById('inp-v-role').value = '';
+    document.getElementById('inp-v-bio').value = '';
+    modalImport.hidden = true;
+    cancelAnimationFrame(previewRaf);
+    playSfx('arrive', { volume: 0.45 });
+    persistNow();
+
+    if (voice.mode === 'mimic' && settings.useMimicEngine !== false) {
+      preloadMimicEngine();
+    }
+    if (document.getElementById('chk-walk-immediately').checked) {
+      setWalkMode(newVillager.id);
+    }
+    openChatPanel(newVillager.id);
+    triggerSpeech(newVillager, `Hey everyone! I'm ${name}, excited to be in AI Village!`);
+  } catch (err) {
+    importErrEl.textContent = err.message || 'Could not import villager.';
+    importErrEl.hidden = false;
+  } finally {
+    createBtn.disabled = false;
+    createBtn.textContent = 'Drop into Village';
   }
-
-  const newVillager = {
-    id: 'v_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-    name,
-    role,
-    bio,
-    color: draft.color,
-    accessory: draft.accessory,
-    voice,
-    home: 'square',
-    mood: 'Excited',
-    x: (Math.random() - 0.5) * 60,
-    y: 35 + (Math.random() - 0.5) * 30,
-    targetX: 0,
-    targetY: 42,
-    facing: 1,
-    walkPhase: 0,
-    blinkTimer: 2,
-    mouthAngle: 0,
-    mouthTarget: 0,
-    isSpeaking: false,
-    idleTimer: 3,
-    memories: [{ text: `Just arrived in AI Village as the new ${role}!`, withWhom: 'Village', ts: Date.now() }],
-    bonds: {},
-    chatHistory: [],
-    isImported: true,
-  };
-
-  state.villagers.push(newVillager);
-  modalImport.hidden = true;
-  cancelAnimationFrame(previewRaf);
-  playSfx('arrive', { volume: 0.45 });
-  persistNow();
-
-  if (document.getElementById('chk-walk-immediately').checked) {
-    setWalkMode(newVillager.id);
-  }
-  openChatPanel(newVillager.id);
-  triggerSpeech(newVillager, `Hey everyone! I'm ${name}, glad to finally be in AI Village!`);
 });
 
 /* ==========================================================================
-   Brain & Shared Village Sync Modal
+   Brain & Shared Village Sync Modal + Live MIMIC Toast
    ========================================================================== */
 const modalBrain = document.getElementById('modal-brain');
 const selBrainMode = document.getElementById('sel-brain-mode');
@@ -900,9 +1052,17 @@ document.getElementById('inp-import-json').addEventListener('change', async (e) 
   e.target.value = '';
 });
 
-onMimicEngineStatus((msg) => {
+onMimicEngineStatus((msg, busy) => {
   const el = document.getElementById('mimic-engine-status');
-  if (el) el.textContent = msg;
+  if (el && msg) el.textContent = msg;
+  const toast = document.getElementById('mimic-toast');
+  const toastText = document.getElementById('mimic-toast-text');
+  if (busy && msg) {
+    toastText.textContent = msg;
+    toast.hidden = false;
+  } else {
+    toast.hidden = true;
+  }
 });
 
 function escapeHtml(s) {
@@ -934,13 +1094,12 @@ async function boot() {
   updateMeta();
   requestAnimationFrame(loop);
 
-  // Welcome line shortly after load so the village immediately feels alive!
   setTimeout(() => {
-    const milo = state.villagers[0];
-    if (milo && !getActiveSpeakerId()) {
-      triggerSpeech(milo, 'Welcome to AI Village! Click any of us to talk, or import your own villager.');
+    const kip = state.villagers.find((v) => v.id === 'v_kip') || state.villagers[0];
+    if (kip && !getActiveSpeakerId()) {
+      triggerSpeech(kip, 'Welcome to AI Village! Click any of us to talk, or explore the map.');
     }
-  }, 1300);
+  }, 1200);
 }
 
 boot();

@@ -1,6 +1,9 @@
 /* ==========================================================================
-   mimic-bridge.js — MIMIC IndexedDB Voice Bridge + Real-Time TTS & Flap Sync
-   Shares `mimic-voice-studio-v1` IndexedDB seamlessly with landrcy.github.io/mimic!
+   mimic-bridge.js — Smart Natural TTS Voices + Seamless MIMIC Voice Cloning
+   1. Ranks & picks the highest-quality Natural / Neural / Google / Apple voices
+      (avoiding robotic/novelty system voices) with distinct per-villager tuning.
+   2. Shares `mimic-voice-studio-v1` IndexedDB with MIMIC AND supports direct
+      mic recording or WAV/MP3 clip upload with live progress status!
    ========================================================================== */
 
 import { isMuted, playFlapTap } from './sfx.js';
@@ -52,12 +55,15 @@ export async function getMimicVoice(id) {
   }
 }
 
-export async function saveQuickMimicVoice(name, audioBlob) {
-  const clean = await decodeTo24kMono(audioBlob, { studioClean: true });
+export async function saveQuickMimicVoice(name, audioBlobOrFile) {
+  const clean = await decodeTo24kMono(audioBlobOrFile, { studioClean: true });
+  if (!clean.pcm || clean.pcm.length < 4800) {
+    throw new Error('Clip too short — please record or upload at least 1 second of clear speech.');
+  }
   const id = 'v_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
   const profile = {
     id,
-    name: name.trim() || 'My Voice',
+    name: (name || 'My Voice').trim(),
     duration: clean.duration,
     pcm: clean.pcm,
     createdAt: Date.now(),
@@ -72,8 +78,17 @@ export async function saveQuickMimicVoice(name, audioBlob) {
   return profile;
 }
 
+export function previewVoiceProfile(profile) {
+  if (!profile?.pcm) return;
+  const wav = encodeWAV(profile.pcm, 24000);
+  const url = URL.createObjectURL(wav);
+  const a = new Audio(url);
+  a.onended = () => URL.revokeObjectURL(url);
+  a.play().catch(() => {});
+}
+
 /* ==========================================================================
-   On-Device MIMIC Neural Worker (Lazy-loaded only when needed!)
+   On-Device MIMIC Neural Worker (Auto-reuses cached HD or Fast Pocket TTS!)
    ========================================================================== */
 let worker = null;
 let workerReady = false;
@@ -87,8 +102,20 @@ export function onMimicEngineStatus(cb) {
   statusCb = cb;
 }
 
-function setEngineStatus(msg) {
-  if (statusCb) statusCb(msg);
+function setEngineStatus(msg, busy = false) {
+  if (statusCb) statusCb(msg, busy);
+}
+
+async function detectCachedTier() {
+  try {
+    const cache = await caches.open('mimic-pocket-tts-v2');
+    const keys = await cache.keys();
+    const urls = keys.map((k) => k.url);
+    // If user already downloaded Studio HD in MIMIC, reuse it with ZERO re-download!
+    if (urls.some((u) => u.includes('english_2026-04/flow_lm_main_int8.onnx'))) return 'hd';
+    if (urls.some((u) => u.includes('english_18m_refl_2026-10/flow_lm_main_int8.onnx'))) return 'fast';
+  } catch (_) {}
+  return 'fast';
 }
 
 function ensureMimicWorker() {
@@ -97,10 +124,10 @@ function ensureMimicWorker() {
   worker.addEventListener('message', (e) => {
     const { type, data } = e.data || {};
     if (type === 'load:progress') {
-      setEngineStatus(`Loading MIMIC voice engine (${data.overallPercent}%)…`);
+      setEngineStatus(`Loading MIMIC voice engine (${data.overallPercent}%)…`, true);
     } else if (type === 'load:complete') {
       workerReady = true;
-      setEngineStatus('MIMIC neural voice engine ready');
+      setEngineStatus(`MIMIC voice ready (${data.label})`, false);
     } else if (type === 'encode:complete') {
       encodedIds.add(data.id);
       const p = pendingChunks.get('enc:' + data.id);
@@ -109,7 +136,7 @@ function ensureMimicWorker() {
       const p = pendingChunks.get(data.requestId);
       if (p) { pendingChunks.delete(data.requestId); p.resolve(new Float32Array(data.waveform)); }
     } else if (type === 'error') {
-      setEngineStatus(`MIMIC error: ${data.message}`);
+      setEngineStatus(`MIMIC error: ${data.message}`, false);
       if (data.requestId && pendingChunks.has(data.requestId)) {
         const p = pendingChunks.get(data.requestId);
         pendingChunks.delete(data.requestId);
@@ -120,10 +147,16 @@ function ensureMimicWorker() {
   return worker;
 }
 
+export async function preloadMimicEngine() {
+  return ensureMimicReady();
+}
+
 async function ensureMimicReady() {
   if (workerReady) return true;
   if (workerLoading) return workerLoading;
+  const tier = await detectCachedTier();
   const w = ensureMimicWorker();
+  setEngineStatus(`Warming up MIMIC voice (${tier === 'hd' ? 'Studio HD' : 'Fast 18M'})…`, true);
   workerLoading = new Promise((resolve, reject) => {
     const onMsg = (e) => {
       if (e.data?.type === 'load:complete') {
@@ -135,8 +168,7 @@ async function ensureMimicReady() {
       }
     };
     w.addEventListener('message', onMsg);
-    // Use Fast 18M inside AI Village for snappy real-time conversation!
-    w.postMessage({ type: 'load', data: { tier: 'fast' } });
+    w.postMessage({ type: 'load', data: { tier } });
   });
   try {
     return await workerLoading;
@@ -152,6 +184,7 @@ async function synthesizeWithMimic(voiceProfile, text) {
   const w = ensureMimicWorker();
 
   if (!encodedIds.has(voiceProfile.id)) {
+    setEngineStatus(`Learning ${voiceProfile.name}'s voice…`, true);
     const pcmCopy = new Float32Array(voiceProfile.pcm);
     await new Promise((resolve, reject) => {
       pendingChunks.set('enc:' + voiceProfile.id, { resolve, reject });
@@ -159,6 +192,7 @@ async function synthesizeWithMimic(voiceProfile, text) {
     });
   }
 
+  setEngineStatus(`Speaking in ${voiceProfile.name}'s cloned voice…`, true);
   const requestId = 'r_' + (reqSeq++);
   const wave = await new Promise((resolve, reject) => {
     pendingChunks.set(requestId, { resolve, reject });
@@ -176,20 +210,42 @@ async function synthesizeWithMimic(voiceProfile, text) {
     });
   });
 
+  setEngineStatus('', false);
   return encodeWAV(wave, 24000);
 }
 
 /* ==========================================================================
-   Unified Speech Controller (MIMIC Neural Voice OR Browser Web Speech TTS)
-   Drives villager.mouthTarget (0..1) for R.E.P.O.-style head flapping!
+   Smart Natural Voice Ranking (Avoids Robotic / Novelty System Voices!)
    ========================================================================== */
-let availableVoices = [];
+const NOVELTY_RE = /\b(albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|good news|hysterical|jester|junior|organ|pipe|superstar|trinoids|whisper|wobble|zarvox|ralph|fred|kathy|princess|espeak)\b/i;
+const FEMALE_HINT_RE = /\b(aria|jenny|emma|ava|samantha|karen|moira|tessa|serena|victoria|kate|allison|susan|zira|female|fiona|veena|libby|sonia|natasha)\b/i;
+const MALE_HINT_RE = /\b(guy|christopher|steffan|brian|andrew|daniel|alex|oliver|ryan|george|david|mark|male|arthur|liam|william)\b/i;
+
+function scoreVoice(v) {
+  let s = 0;
+  if (/^en[-_](US|GB|AU|CA|IE)/i.test(v.lang)) s += 40;
+  else if (/^en/i.test(v.lang)) s += 20;
+  else return -100;
+
+  if (NOVELTY_RE.test(v.name)) return -50;
+  if (/natural|neural|online/i.test(v.name)) s += 60;
+  if (/google/i.test(v.name)) s += 45;
+  if (/enhanced|premium|siri/i.test(v.name)) s += 42;
+  if (/\b(aria|guy|jenny|emma|brian|andrew|ava|samantha|daniel|karen|moira|serena|tessa|libby|ryan)\b/i.test(v.name)) s += 35;
+  if (v.localService === false) s += 15; // Cloud neural voices in Edge/Chrome sound vastly better
+  return s;
+}
+
+let rankedVoices = [];
 function refreshVoices() {
   if (!('speechSynthesis' in window)) return;
-  const v = window.speechSynthesis.getVoices();
-  if (v && v.length) {
-    availableVoices = v.filter((x) => /^en/i.test(x.lang)).concat(v.filter((x) => !/^en/i.test(x.lang)));
-  }
+  const raw = window.speechSynthesis.getVoices() || [];
+  if (!raw.length) return;
+  rankedVoices = raw
+    .map((v) => ({ v, score: scoreVoice(v) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.v);
 }
 if ('speechSynthesis' in window) {
   refreshVoices();
@@ -198,55 +254,82 @@ if ('speechSynthesis' in window) {
 
 export function getBrowserVoices() {
   refreshVoices();
-  return availableVoices;
+  return rankedVoices;
 }
 
+function pickBestVoiceForVillager(villager) {
+  const voices = getBrowserVoices();
+  if (!voices.length) return null;
+  if (villager.voice?.voiceName) {
+    const exact = voices.find((v) => v.name === villager.voice.voiceName);
+    if (exact) return exact;
+  }
+
+  const topPool = voices.slice(0, Math.min(12, voices.length));
+  const gender = villager.voice?.gender;
+  let filtered = topPool;
+  if (gender === 'female') {
+    const f = topPool.filter((v) => FEMALE_HINT_RE.test(v.name));
+    if (f.length) filtered = f;
+  } else if (gender === 'male') {
+    const m = topPool.filter((v) => MALE_HINT_RE.test(v.name));
+    if (m.length) filtered = m;
+  }
+
+  const idx = Math.abs(hashStr(villager.id)) % filtered.length;
+  return filtered[idx];
+}
+
+/* ==========================================================================
+   Unified Speech Controller
+   ========================================================================== */
 let audioCtx = null;
-let currentAudio = null;
 let activeSpeakerId = null;
 
 export function getActiveSpeakerId() {
   return activeSpeakerId;
 }
 
-export async function speakAsVillager(villager, text, { useMimicEngine = true, onStart, onWord, onEnd } = {}) {
+export function stopAllSpeech() {
+  try { window.speechSynthesis.cancel(); } catch (_) {}
+  activeSpeakerId = null;
+}
+
+export async function speakAsVillager(villager, text, { useMimicEngine = true, onStart, onEnd } = {}) {
   const clean = (text || '').trim();
   if (!clean) return;
 
   activeSpeakerId = villager.id;
   villager.isSpeaking = true;
 
-  // 1. Try on-device MIMIC neural voice clone if villager has a MIMIC voice attached!
   if (!isMuted() && useMimicEngine && villager.voice?.mode === 'mimic' && villager.voice.mimicId) {
     try {
       const profile = await getMimicVoice(villager.voice.mimicId);
       if (profile && profile.pcm) {
         const wavBlob = await synthesizeWithMimic(profile, clean);
         if (wavBlob) {
-          await playBlobWithFlapSync(villager, wavBlob, clean, { onStart, onWord, onEnd });
+          await playBlobWithFlapSync(villager, wavBlob, { onStart, onEnd });
           return;
         }
       }
     } catch (err) {
-      console.warn('MIMIC synth fallback to browser TTS:', err);
+      console.warn('MIMIC synth fallback to natural TTS:', err);
+      setEngineStatus('', false);
     }
   }
 
-  // 2. Crisp Browser Web Speech TTS (with syllable-synced R.E.P.O. head flapping)
   if (!isMuted() && 'speechSynthesis' in window) {
-    await speakWithWebSpeech(villager, clean, { onStart, onWord, onEnd });
+    await speakWithWebSpeech(villager, clean, { onStart, onEnd });
     return;
   }
 
-  // 3. Muted / Headless visual-only fallback (still flaps head & drops letters smoothly!)
-  await speakVisualOnly(villager, clean, { onStart, onWord, onEnd });
+  await speakVisualOnly(villager, clean, { onStart, onEnd });
 }
 
-function playBlobWithFlapSync(villager, wavBlob, text, { onStart, onWord, onEnd }) {
+function playBlobWithFlapSync(villager, wavBlob, { onStart, onEnd }) {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(wavBlob);
     const audio = new Audio(url);
-    currentAudio = audio;
 
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
@@ -262,10 +345,8 @@ function playBlobWithFlapSync(villager, wavBlob, text, { onStart, onWord, onEnd 
       data = new Uint8Array(analyser.frequencyBinCount);
     } catch (_) {}
 
-    const words = text.split(/\s+/);
     let rafId = 0;
     let started = false;
-    let lastWordIdx = -1;
 
     const tick = () => {
       if (audio.paused || audio.ended) return;
@@ -276,18 +357,9 @@ function playBlobWithFlapSync(villager, wavBlob, text, { onStart, onWord, onEnd 
           const v = (data[i] - 128) / 128;
           sum += v * v;
         }
-        const rms = Math.sqrt(sum / data.length);
-        villager.mouthTarget = Math.min(1, rms * 6.2);
+        villager.mouthTarget = Math.min(1, Math.sqrt(sum / data.length) * 6.5);
       } else {
         villager.mouthTarget = 0.4 + 0.5 * Math.abs(Math.sin(performance.now() * 0.018));
-      }
-
-      if (audio.duration > 0) {
-        const idx = Math.min(words.length - 1, Math.floor((audio.currentTime / audio.duration) * words.length));
-        if (idx > lastWordIdx) {
-          lastWordIdx = idx;
-          if (onWord) onWord(idx, words[idx]);
-        }
       }
       rafId = requestAnimationFrame(tick);
     };
@@ -303,10 +375,7 @@ function playBlobWithFlapSync(villager, wavBlob, text, { onStart, onWord, onEnd 
     };
 
     audio.onplay = () => {
-      if (!started) {
-        started = true;
-        if (onStart) onStart();
-      }
+      if (!started) { started = true; if (onStart) onStart(); }
       rafId = requestAnimationFrame(tick);
     };
     audio.onended = finish;
@@ -315,30 +384,18 @@ function playBlobWithFlapSync(villager, wavBlob, text, { onStart, onWord, onEnd 
   });
 }
 
-function speakWithWebSpeech(villager, text, { onStart, onWord, onEnd }) {
+function speakWithWebSpeech(villager, text, { onStart, onEnd }) {
   return new Promise((resolve) => {
     try { window.speechSynthesis.cancel(); } catch (_) {}
 
     const utter = new SpeechSynthesisUtterance(text);
-    const voices = getBrowserVoices();
-    if (voices.length) {
-      let chosen = null;
-      if (villager.voice?.voiceName) {
-        chosen = voices.find((v) => v.name === villager.voice.voiceName);
-      }
-      if (!chosen) {
-        const idx = Math.abs(hashStr(villager.id)) % voices.length;
-        chosen = voices[idx];
-      }
-      if (chosen) utter.voice = chosen;
-    }
+    const chosen = pickBestVoiceForVillager(villager);
+    if (chosen) utter.voice = chosen;
     utter.pitch = villager.voice?.pitch ?? 1.0;
-    utter.rate = villager.voice?.rate ?? 1.02;
-    utter.volume = 0.92;
+    utter.rate = villager.voice?.rate ?? 1.0;
+    utter.volume = 0.94;
 
-    const words = text.split(/\s+/);
     let flapTimer = 0;
-    let wordIdx = 0;
     let ended = false;
 
     const finish = () => {
@@ -356,31 +413,22 @@ function speakWithWebSpeech(villager, text, { onStart, onWord, onEnd }) {
       if (onStart) onStart();
       let phase = 0;
       flapTimer = setInterval(() => {
-        phase += 0.55;
+        phase += 0.58;
         villager.mouthTarget = Math.max(0.08, Math.abs(Math.sin(phase)) * (0.65 + Math.random() * 0.35));
       }, 75);
     };
-
     utter.onboundary = (ev) => {
-      if (ev.name === 'word') {
-        villager.mouthTarget = 0.95;
-        if (onWord) onWord(wordIdx, words[wordIdx] || '');
-        wordIdx++;
-      }
+      if (ev.name === 'word') villager.mouthTarget = 0.96;
     };
-
     utter.onend = finish;
     utter.onerror = finish;
 
-    // Safety timeout in case a browser stalls speechSynthesis
-    const estMs = Math.max(2400, text.length * 95 + 1600);
-    setTimeout(finish, estMs);
-
+    setTimeout(finish, Math.max(2600, text.length * 95 + 1800));
     window.speechSynthesis.speak(utter);
   });
 }
 
-function speakVisualOnly(villager, text, { onStart, onWord, onEnd }) {
+function speakVisualOnly(villager, text, { onStart, onEnd }) {
   return new Promise((resolve) => {
     const words = text.split(/\s+/);
     if (onStart) onStart();
@@ -394,12 +442,11 @@ function speakVisualOnly(villager, text, { onStart, onWord, onEnd }) {
         resolve();
         return;
       }
-      villager.mouthTarget = 0.85;
+      villager.mouthTarget = 0.88;
       playFlapTap();
-      if (onWord) onWord(i, words[i]);
-      setTimeout(() => { villager.mouthTarget = 0.12; }, 110);
+      setTimeout(() => { villager.mouthTarget = 0.1; }, 110);
       i++;
-      setTimeout(step, 210);
+      setTimeout(step, 200);
     };
     step();
   });
